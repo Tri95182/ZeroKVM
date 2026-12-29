@@ -53,13 +53,16 @@ build_module() {	# path in the kernel's source; Ubuntu ships neither of the two
 	[ -s "$RIG/$name/$name.ko" ] && return
 	mkdir -p "$RIG/$name"
 	get "$LINUX/$1" "$RIG/$name/$name.c"
+	# Linux's DisplayLink driver sends to endpoint 1, which is also what a CardputerZero has first.
+	[ "$name" != dummy_hcd ] || sed -i 's/"ep2out-bulk"/"ep1out-bulk"/;t
+		s/"ep1out-bulk"/"ep2out-bulk"/' "$RIG/$name/$name.c"
 	echo "obj-m += $name.o" > "$RIG/$name/Makefile"
 	make -s -C "/lib/modules/$KERNEL/build" M="$RIG/$name" modules
 }
 build_module drivers/usb/gadget/udc/dummy_hcd.c
 build_module drivers/video/fbdev/vfb.c
 pc_order="rc-core cec mc videobuf2-common videodev videobuf2-v4l2 videobuf2-memops videobuf2-vmalloc v4l2-dv-timings
-	videobuf2-dma-contig v4l2-tpg vivid udc-core hid usbhid hid-generic dummy_hcd vfb"
+	videobuf2-dma-contig v4l2-tpg vivid udc-core hid usbhid hid-generic dummy_hcd vfb udl"
 
 # --- the two small systems ----------------------------------------------------
 B=$RIG/build
@@ -67,11 +70,13 @@ rm -rf "$B"
 mkdir -p "$B"
 for arch in pi pc; do
 	r=$B/$arch
-	mkdir -p "$r/bin" "$r/dev" "$r/etc" "$r/home" "$r/mods" "$r/proc" "$r/sys" "$r/tmp"
+	mkdir -p "$r/bin" "$r/dev" "$r/etc" "$r/home" "$r/mods" "$r/proc" "$r/run" "$r/sys" "$r/tmp"
 	if [ $arch = pi ]; then
 		cc=aarch64-linux-gnu-gcc order=$pi_order busybox=$RIG/busybox-arm64 tty=ttyAMA1
 	else
 		cc=gcc order=$pc_order busybox=/bin/busybox tty=ttyS0
+		# For the test called phone, if "web/build.sh pc" made it.
+		[ ! -s web/dist/zerokvm-web-pc ] || cp web/dist/zerokvm-web-pc "$r/bin/zerokvm-web"
 	fi
 	cp "$busybox" "$r/bin/busybox"
 	$cc -O2 -static -o "$r/bin/devtool" test/devtool.c
@@ -82,7 +87,7 @@ for arch in pi pc; do
 	if [ $arch = pi ]; then
 		for m in $order; do cp "$RPIFW/mods/$m.ko" "$r/mods/"; done
 	else
-		for m in $order libcomposite usb_f_hid; do
+		for m in $order libcomposite usb_f_hid usb_f_fs; do
 			f=$RIG/$m/$m.ko
 			[ -s "$f" ] || f=$(find "$RIG/ub/x/lib/modules" -name "$m.ko*" | head -1)
 			case $f in
@@ -106,7 +111,8 @@ while read m; do
 done < /mods/order
 if [ -e /mods/libcomposite.ko ]; then
 	mount -t configfs c /sys/kernel/config
-	insmod /mods/libcomposite.ko; insmod /mods/usb_f_hid.ko
+	insmod /mods/libcomposite.ko; insmod /mods/usb_f_hid.ko; insmod /mods/usb_f_fs.ko
+	ifconfig lo 127.0.0.1; ifconfig eth0 10.0.2.15
 fi
 echo READY
 exec setsid sh -c "exec sh </dev/@TTY@ >/dev/@TTY@ 2>&1"

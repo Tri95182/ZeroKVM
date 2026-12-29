@@ -341,6 +341,7 @@ static bool start(struct capture *c, struct v4l2_dv_timings *t)
 		.w = f.fmt.pix.width,
 		.h = f.fmt.pix.height,
 		.stride = f.fmt.pix.bytesperline,
+		.changed = { 0, 0, f.fmt.pix.width, f.fmt.pix.height },
 		.bt709 = enc == V4L2_YCBCR_ENC_709 || enc == V4L2_YCBCR_ENC_XV709,
 		.full_range = quant == V4L2_QUANTIZATION_FULL_RANGE,
 	};
@@ -441,7 +442,8 @@ static void demo_start(struct capture *c)
 	c->w = m->w;
 	c->h = m->h;
 	c->hz = 30;
-	c->fmt = (struct frame){ .w = c->w, .h = c->h, .stride = c->w * 2 };
+	c->fmt = (struct frame){ .w = c->w, .h = c->h, .stride = c->w * 2,
+		.changed = { 0, 0, c->w, c->h } };
 	c->demo_pix = malloc(c->fmt.stride * c->h);
 	if (!c->demo_pix)
 		abort();
@@ -577,6 +579,7 @@ const struct frame *cap_frame(struct capture *c)
 {
 	if (c->state != CAP_STREAMING || c->held < 0)
 		return NULL;
+	c->fmt.serial = c->frames;
 	if (!c->demo) {
 		c->fmt.data = c->buf[c->held].map;
 		if (c->dmabuf && !c->synced) {

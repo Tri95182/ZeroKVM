@@ -1,13 +1,20 @@
 /*
- * The part that needs root: a USB gadget with a keyboard and a mouse, built
+ * The part that needs root: a USB gadget with a keyboard and two mice, built
  * in configfs. It takes only reports, on the socket it got as stdin, and
  * takes the gadget down when that socket closes.
+ *
+ * As a USB monitor the gadget has one more function, FunctionFS. This part
+ * says what the function looks like and hands its two files to the app. It
+ * never reads what the computer sends there.
  */
+#define _GNU_SOURCE
 #include "hid.h"
 
 #include <dirent.h>
 #include <errno.h>
+#include <endian.h>
 #include <fcntl.h>
+#include <linux/usb/functionfs.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -43,6 +50,20 @@ static const uint8_t mouse_desc[] = {
 	0x02, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x01, 0x81, 0x06, 0xc0, 0xc0,
 };
 
+/* A normal boot mouse, which says how far it moved. Some computers and BIOSes take only this. */
+static const uint8_t move_desc[] = {
+	0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x09, 0x01, 0xa1, 0x00, 0x05, 0x09, 0x19, 0x01, 0x29, 0x03,
+	0x15, 0x00, 0x25, 0x01, 0x95, 0x03, 0x75, 0x01, 0x81, 0x02, 0x95, 0x01, 0x75, 0x05, 0x81, 0x03,
+	0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x09, 0x38, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x03,
+	0x81, 0x06, 0xc0, 0xc0,
+};
+
+#define FFS_DIR "/run/zerokvm-monitor"
+#define FFS_NAME "zerokvm"
+#define FFS_LINK GADGET "/configs/c.1/ffs." FFS_NAME
+#define FFS_FUNCTION GADGET "/functions/ffs." FFS_NAME
+
+#define FUNCTIONS 3
 #define QUEUE 64
 static struct function {
 	const char *name, *subclass, *protocol;
@@ -50,11 +71,13 @@ static struct function {
 	int desc_len, len, fd;
 	uint8_t queue[QUEUE][KEYBOARD_REPORT];
 	int count;
-} functions[2] = {
+} functions[FUNCTIONS] = {
 	{ .name = "keyboard", .subclass = "1", .protocol = "1", .desc = keyboard_desc,
 	  .desc_len = sizeof keyboard_desc, .len = KEYBOARD_REPORT, .fd = -1 },
 	{ .name = "mouse", .subclass = "0", .protocol = "0", .desc = mouse_desc,
 	  .desc_len = sizeof mouse_desc, .len = MOUSE_REPORT, .fd = -1 },
+	{ .name = "move", .subclass = "1", .protocol = "2", .desc = move_desc,
+	  .desc_len = sizeof move_desc, .len = MOVE_REPORT, .fd = -1 },
 };
 
 static void say(const char *fmt, ...)
@@ -98,32 +121,125 @@ static void teardown(void)
 	char p[256];
 
 	put_in(GADGET, "UDC", "\n");
-	for (int i = 0; i < 2; i++) {
+	for (int i = 0; i < FUNCTIONS; i++) {
 		if (functions[i].fd >= 0)
 			close(functions[i].fd);
 		functions[i].fd = -1;
 		snprintf(p, sizeof p, GADGET "/configs/c.1/hid.%s", functions[i].name);
 		unlink(p);
 	}
+	unlink(FFS_LINK);
 	rmdir(GADGET "/configs/c.1/strings/0x409");
 	rmdir(GADGET "/configs/c.1");
-	for (int i = 0; i < 2; i++) {
+	for (int i = 0; i < FUNCTIONS; i++) {
 		snprintf(p, sizeof p, GADGET "/functions/hid.%s", functions[i].name);
 		rmdir(p);
 	}
+	/* The app may still hold its files: it lets go when it hears of this. */
+	umount2(FFS_DIR, MNT_DETACH);
+	rmdir(FFS_DIR);
+	rmdir(FFS_FUNCTION);
 	rmdir(GADGET "/strings/0x409");
 	rmdir(GADGET);
 }
 
-static bool build(void)
+/* The one interface of a DisplayLink monitor: picture data in, on endpoint 1. */
+static bool describe_monitor(int ep0)
+{
+	struct __attribute__((packed)) {
+		struct usb_functionfs_descs_head_v2 h;
+		uint32_t fs_count, hs_count;
+		struct __attribute__((packed)) {
+			struct usb_interface_descriptor i;
+			struct usb_endpoint_descriptor_no_audio e;
+		} fs, hs;
+	} d = {
+		.h = {
+			.magic = htole32(FUNCTIONFS_DESCRIPTORS_MAGIC_V2),
+			.length = htole32(sizeof d),
+			/* The driver asks the device, not this interface, so ask for all of it. */
+			.flags = htole32(FUNCTIONFS_HAS_FS_DESC | FUNCTIONFS_HAS_HS_DESC |
+					 FUNCTIONFS_ALL_CTRL_RECIP | FUNCTIONFS_CONFIG0_SETUP),
+		},
+		.fs_count = htole32(2),
+		.hs_count = htole32(2),
+		.fs = {
+			.i = { .bLength = sizeof d.fs.i, .bDescriptorType = USB_DT_INTERFACE,
+			       .bNumEndpoints = 1, .bInterfaceClass = USB_CLASS_VENDOR_SPEC,
+			       .iInterface = 1 },
+			.e = { .bLength = sizeof d.fs.e, .bDescriptorType = USB_DT_ENDPOINT,
+			       .bEndpointAddress = 1 | USB_DIR_OUT, .bmAttributes = USB_ENDPOINT_XFER_BULK },
+		},
+	};
+	struct __attribute__((packed)) {
+		struct usb_functionfs_strings_head h;
+		uint16_t lang;
+		char text[sizeof "ZeroKVM"];
+	} s = {
+		.h = { .magic = htole32(FUNCTIONFS_STRINGS_MAGIC), .length = htole32(sizeof s),
+		       .str_count = htole32(1), .lang_count = htole32(1) },
+		.lang = htole16(0x409),
+		.text = "ZeroKVM",
+	};
+
+	d.hs = d.fs;
+	d.hs.e.wMaxPacketSize = htole16(512);
+	return write(ep0, &d, sizeof d) == sizeof d && write(ep0, &s, sizeof s) == sizeof s;
+}
+
+static bool give_files(int ep0, int bulk)
+{
+	union { char buf[CMSG_SPACE(2 * sizeof(int))]; struct cmsghdr align; } u = { 0 };
+	struct iovec v = { .iov_base = "monitor", .iov_len = 7 };
+	struct msghdr m = {
+		.msg_iov = &v, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof u.buf,
+	};
+	struct cmsghdr *c = CMSG_FIRSTHDR(&m);
+	int f[2] = { ep0, bulk };
+
+	c->cmsg_level = SOL_SOCKET;
+	c->cmsg_type = SCM_RIGHTS;
+	c->cmsg_len = CMSG_LEN(sizeof f);
+	memcpy(CMSG_DATA(c), f, sizeof f);
+	return sendmsg(0, &m, MSG_NOSIGNAL) == 7;
+}
+
+/* Before the others, so that it gets interface 0 and endpoint 1, where drivers look. */
+static bool add_monitor(void)
+{
+	int ep0, bulk;
+	bool ok;
+
+	if (mkdir(FFS_FUNCTION, 0755) < 0 && errno != EEXIST)
+		return false;
+	if (!make_dir(FFS_DIR) ||
+	    mount(FFS_NAME, FFS_DIR, "functionfs", MS_NOSUID | MS_NODEV | MS_NOEXEC, "mode=0500") < 0)
+		return false;
+	ep0 = open(FFS_DIR "/ep0", O_RDWR | O_CLOEXEC);
+	ok = ep0 >= 0 && describe_monitor(ep0);
+	bulk = ok ? open(FFS_DIR "/ep1", O_RDONLY | O_CLOEXEC) : -1;
+	ok = bulk >= 0 && give_files(ep0, bulk) && symlink(FFS_FUNCTION, FFS_LINK) == 0;
+	/* The app has its own copies: when it ends, so does the monitor. */
+	if (bulk >= 0)
+		close(bulk);
+	if (ep0 >= 0)
+		close(ep0);
+	return ok;
+}
+
+static bool build(bool monitor)
 {
 	char dir[256], link[256], num[8];
 
-	if (!make_dir(GADGET) || !put_in(GADGET, "idVendor", "0x1d6b") ||
-	    !put_in(GADGET, "idProduct", "0x0104") || !put_in(GADGET, "bcdDevice", "0x0100") ||
+	if (!make_dir(GADGET) ||
+	    /* A DisplayLink driver looks for its own maker's number, and nothing else will do. */
+	    !put_in(GADGET, "idVendor", monitor ? "0x17e9" : "0x1d6b") ||
+	    !put_in(GADGET, "idProduct", monitor ? "0x4010" : "0x0104") ||
+	    !put_in(GADGET, "bcdDevice", monitor ? "0x0130" : "0x0100") ||
 	    !put_in(GADGET, "bcdUSB", "0x0200") || !make_dir(GADGET "/strings/0x409") ||
 	    !put_in(GADGET "/strings/0x409", "manufacturer", "ZeroKVM") ||
-	    !put_in(GADGET "/strings/0x409", "product", "ZeroKVM keyboard and mouse") ||
+	    !put_in(GADGET "/strings/0x409", "product",
+		    monitor ? "ZeroKVM monitor" : "ZeroKVM keyboard and mouse") ||
 	    !make_dir(GADGET "/configs/c.1") ||
 	    /* Self-powered, and may wake the computer. */
 	    !put_in(GADGET "/configs/c.1", "bmAttributes", "0xe0") ||
@@ -131,7 +247,9 @@ static bool build(void)
 	    !make_dir(GADGET "/configs/c.1/strings/0x409") ||
 	    !put_in(GADGET "/configs/c.1/strings/0x409", "configuration", "Keyboard and mouse"))
 		return false;
-	for (int i = 0; i < 2; i++) {
+	if (monitor && !add_monitor())
+		return false;
+	for (int i = 0; i < FUNCTIONS; i++) {
 		struct function *f = &functions[i];
 		char desc[300];
 
@@ -209,6 +327,22 @@ static void enqueue(struct function *f, const uint8_t *r)
 			return;
 		}
 	}
+	/* The other mouse's steps add up instead, while there is room in a byte. */
+	if (f == &functions[2] && f->count) {
+		uint8_t *last = f->queue[f->count - 1];
+		int s[3];
+		bool fits = last[0] == r[0];
+
+		for (int i = 0; i < 3; i++) {
+			s[i] = (int8_t)last[i + 1] + (int8_t)r[i + 1];
+			fits &= s[i] >= -127 && s[i] <= 127;
+		}
+		if (fits) {
+			for (int i = 0; i < 3; i++)
+				last[i + 1] = s[i];
+			return;
+		}
+	}
 	if (f->count == QUEUE) {
 		/* The computer stopped listening: keep only the newest, so no key sticks. */
 		f->count = 0;
@@ -239,7 +373,7 @@ static void on_signal(int s)
 	stop = 1;
 }
 
-int usb_helper_main(void)
+int usb_helper_main(bool monitor)
 {
 	struct sigaction sa = { .sa_handler = on_signal };
 	char udc[64], path[128], last[32] = "";
@@ -273,15 +407,17 @@ int usb_helper_main(void)
 		say("error No USB device port in this system.");
 		return 1;
 	}
-	if (!build() || !put_in(GADGET, "UDC", udc)) {
-		if (errno == EBUSY)
+	if (!build(monitor) || !put_in(GADGET, "UDC", udc)) {
+		if (errno == ENODEV && monitor)
+			say("error This system can't be a USB monitor.");
+		else if (errno == EBUSY)
 			say("error Another app uses the USB port.");
 		else
 			say("error USB setup: %s", strerror(errno));
 		teardown();
 		return 1;
 	}
-	if (!open_node(&functions[0]) || !open_node(&functions[1])) {
+	if (!open_node(&functions[0]) || !open_node(&functions[1]) || !open_node(&functions[2])) {
 		say("error USB keyboard node: %s", strerror(errno));
 		teardown();
 		return 1;
@@ -290,11 +426,12 @@ int usb_helper_main(void)
 	state = open(path, O_RDONLY | O_CLOEXEC);
 
 	while (!stop) {
-		struct pollfd p[4] = {
+		struct pollfd p[5] = {
 			{ .fd = 0, .events = POLLIN },
 			{ .fd = state, .events = POLLPRI | POLLERR },
 			{ .fd = functions[0].count ? functions[0].fd : -1, .events = POLLOUT },
 			{ .fd = functions[1].count ? functions[1].fd : -1, .events = POLLOUT },
+			{ .fd = functions[2].count ? functions[2].fd : -1, .events = POLLOUT },
 		};
 		char now[32] = "";
 		ssize_t n = pread(state, now, sizeof now - 1, 0);
@@ -305,7 +442,7 @@ int usb_helper_main(void)
 			strcpy(last, now);
 			say("state %s", now);
 		}
-		if (poll(p, 4, -1) < 0 && errno != EINTR)
+		if (poll(p, 5, -1) < 0 && errno != EINTR)
 			break;
 		if (p[0].revents) {
 			uint8_t m[64];
@@ -317,9 +454,11 @@ int usb_helper_main(void)
 				enqueue(&functions[0], m + 1);
 			else if (n == 1 + MOUSE_REPORT && m[0] == 'M')
 				enqueue(&functions[1], m + 1);
+			else if (n == 1 + MOVE_REPORT && m[0] == 'R')
+				enqueue(&functions[2], m + 1);
 		}
-		flush(&functions[0]);
-		flush(&functions[1]);
+		for (int i = 0; i < FUNCTIONS; i++)
+			flush(&functions[i]);
 	}
 	teardown();
 	return 0;

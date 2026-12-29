@@ -1,18 +1,19 @@
 #!/usr/bin/env python3
 """Run ZeroKVM in emulators and check what it does. First: test/rig.sh
-   test/run.py [picture signal modes link usb noroot]
+   test/run.py [picture signal modes link usb monitor phone noroot]
+   phone needs "web/build.sh pc" before test/rig.sh, and Node with Playwright.
 Screenshots go to $RIG/shots."""
-import os, re, sys, time
+import os, re, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from emu import Emu, RIG
+from emu import Emu, RIG, WEB_PORT
 
 SHOTS = f"{RIG}/shots"; os.makedirs(SHOTS, exist_ok=True)
 C = "devtool ctrl /dev/video0 "
 SIGNAL = C + "'DV Timings Signal Mode' "          # 0 current, 1 none, 2 no lock, 3 out of range, 4 selected
 # evdev codes
 ESC, K4, K5, K6, K7, K8, ENTER = 1, 5, 6, 7, 8, 9, 28
-F, X, Z, C_, H, S, A, SPACE, FN = 33, 45, 44, 46, 35, 31, 30, 57, 389
+F, X, Z, C_, H, S, A, SPACE, FN, N = 33, 45, 44, 46, 35, 31, 30, 57, 389, 49
 
 def ok(what, cond, detail=""):
     assert cond, f"{what}: {detail}"
@@ -39,7 +40,7 @@ def picture(e):
     ok("frozen stays still", a[20 * 320:150 * 320] == b[20 * 320:150 * 320])
     e.key(SPACE, S); ok("picture saved", "hdmi-" in e.run("sleep 1; ls /home/Pictures"))
     e.key(K8); e.shot(f"{SHOTS}/menu.png")
-    e.key(C_, ESC); ok("mode kept", "mode=1" in e.run("sleep 2; cat /home/.config/zerokvm/settings"))
+    e.key(X, X, C_, ESC); ok("mode kept", "mode=1" in e.run("sleep 2; cat /home/.config/zerokvm/settings"))
     ok("EDID changed", "c791" in e.run("devtool edid /dev/video0"))
     e.key(H); time.sleep(2.6); e.shot(f"{SHOTS}/keys.png"); e.key(H)
     log = e.run("cat /tmp/log"); ok("cached buffers", "cached buffers" in log and "uncached" not in log, log)
@@ -83,12 +84,13 @@ def link(e):
 
 def typed(e): return re.findall(r"(key|abs|rel) (\d+) (-?\d+)", e.run("sleep .4; cat /tmp/w; > /tmp/w"))
 
+def downs(t): return [int(c) for k, c, v in t if k == "key" and v == "1"]
+
 def usb(e):
     """Keys and pointer as the computer on the other end of the cable sees them."""
     e.run("echo 0 > /proc/sys/kernel/ctrl-alt-del")     # or the computer obeys and restarts
     e.app(); e.key(K4); e.run("sleep 2; (devtool watch >> /tmp/w &); sleep 1"); e.shot(f"{SHOTS}/type.png")
-    w = e.run("cat /tmp/w; >/tmp/w"); ok("two devices", "watching 2" in w, w)
-    downs = lambda t: [int(c) for k, c, v in t if k == "key" and v == "1"]
+    w = e.run("cat /tmp/w; >/tmp/w"); ok("three devices", "watching 3" in w, w)
     e.key(H, 23, 26, ESC, 103, 59); ok("letters, a Sym symbol, Esc, arrow, F1", downs(typed(e)) == [35, 23, 42, 2, 1, 103, 59])
     e.key("+29", 46, "-29"); ok("Ctrl+C", typed(e) == [("key", "29", "1"), ("key", "46", "1"), ("key", "46", "0"), ("key", "29", "0")])
     e.key(f"+{FN}", 56, f"-{FN}", 38); ok("Super+L", downs(typed(e)) in ([125, 38], [38, 125]))
@@ -101,7 +103,10 @@ def usb(e):
     ok("drag", t[0] == ("key", "272", "1") and ("abs", "1") in [a[:2] for a in t] and t[-1] == ("key", "272", "0"), t)
     e.key(14, 19); t = typed(e); ok("right button, wheel", ("key", "273", "1") in t and ("rel", "8", "1") in t, t)
     e.key(K7, K7, K7, K7); e.shot(f"{SHOTS}/mouse-zoomed.png")
-    e.key(K8, X, X, X, ENTER); time.sleep(.3); t = typed(e); e.shot(f"{SHOTS}/cad.png"); ok("Ctrl+Alt+Del", set(downs(t)) == {29, 56, 111}, t)
+    e.key(K8, X, X, X, C_); e.shot(f"{SHOTS}/menu-mouse.png"); e.key(ESC); typed(e)      # the normal mouse
+    e.key(f"+{Z}"); time.sleep(.5); e.key(f"-{Z}", ENTER, 19); t = typed(e); xs = [int(v) for k, c, v in t if (k, c) == ("rel", "0")]
+    ok("normal mouse", xs and max(xs) < 0 and sum(xs) < -20 and not [a for a in t if a[0] == "abs"] and ("key", "272", "1") in t and ("rel", "8", "1") in t, t)
+    e.key(K8, X, ENTER); time.sleep(.3); t = typed(e); e.shot(f"{SHOTS}/cad.png"); ok("Ctrl+Alt+Del", set(downs(t)) == {29, 56, 111}, t)
     ok("gadget is there", "zerokvm" in e.run("ls /sys/kernel/config/usb_gadget"))
     e.key(K4, "+30"); e.run("kill -9 $(pidof zerokvm | tr ' ' '\\n' | sort -n | head -1)")
     for _ in range(10):
@@ -109,18 +114,93 @@ def usb(e):
         if "unplugged" in w and not g: break
     ok("killed: keyboard unplugged, gadget gone", "unplugged" in w and not g, f"{w!r} {g!r} {e.run('ps | grep zerokvm')}")
 
+def fb1(e, *colours):
+    """Fill the USB monitor with bands of these colours (RGB565 or 32 bits), as a desktop would."""
+    w, h = map(int, e.run("cat /sys/class/graphics/fb1/virtual_size").split(",")); bits = int(e.run("cat /sys/class/graphics/fb1/bits_per_pixel"))
+    line = int(e.run("cat /sys/class/graphics/fb1/stride")); rows = h // len(colours); cmd = ""
+    for r_, g, b in colours:
+        px = bytes([b, g, r_, 0]) if bits == 32 else ((r_ >> 3) << 11 | (g >> 2) << 5 | b >> 3).to_bytes(2, "little")
+        cmd += f"printf '{''.join(f'{chr(92)}{v:03o}' for v in px * (64 // len(px)))}' > /tmp/px; for i in 1 2 3 4 5 6; do cat /tmp/px /tmp/px > /tmp/p2; mv /tmp/p2 /tmp/px; done; "
+        cmd += f"for i in $(seq {line * rows // 4096 + 1}); do cat /tmp/px; done | head -c {line * rows}; "
+    # In one piece: after small writes Linux's driver leaves out parts of lines (seen in what it sends).
+    e.run(f"({cmd}) > /tmp/fb; dd if=/tmp/fb of=/dev/fb1 bs={line * h} 2>/dev/null; sleep 1.5", 40); return w, h
+
+RED, GREEN, BLUE, WHITE = (248, 0, 0), (0, 252, 0), (0, 0, 248), (248, 252, 248)
+
+def monitor(e):
+    """The USB monitor, with Linux's own DisplayLink driver as the computer."""
+    e.run("echo 0 > /proc/sys/kernel/ctrl-alt-del"); e.app(); e.key(K8, C_); e.shot(f"{SHOTS}/menu-usb.png"); e.key(ESC); e.run("sleep 4")
+    e.shot(f"{SHOTS}/monitor-start.png"); d = e.run("dmesg | grep -iE 'udl|gadget|17e9|usb 1-' | tail -8; cat /tmp/log")
+    ok("the driver found it", "fb1" in e.run("ls /dev"), d)
+    w, h = fb1(e, RED, GREEN, BLUE, WHITE); ok("mode", (w, h) == (1280, 720), (w, h))
+    px = e.shot(f"{SHOTS}/monitor.png")
+    for i, want in enumerate((RED, GREEN, BLUE, WHITE)): got = {rgb(px, x, y) for x in range(12, 308) for y in range(4 + i * 42, 38 + i * 42)}; ok(f"band {i}", got == {want}, f"{got} not {want}")
+    time.sleep(3)       # until the bars are gone
+    t = e.run("a=$(awk '{print $14+$15}' /proc/$(pidof zerokvm | tr ' ' '\\n' | sort -n | head -1)/stat); sleep 3; b=$(awk '{print $14+$15}' /proc/$(pidof zerokvm | tr ' ' '\\n' | sort -n | head -1)/stat); echo ticks $((b-a))")
+    ok("idle when nothing changes", int(t.split()[-1]) <= 6, t)
+    e.key(S); ok("picture saved", "hdmi-" in e.run("sleep 1; ls /home/Pictures"))
+    e.key(K4); e.run("(devtool watch >> /tmp/w &); sleep 1"); w = e.run("cat /tmp/w; >/tmp/w"); ok("keyboard and mice too", "watching 3" in w, w)
+    e.key(H); ok("types", downs(typed(e)) == [35]); e.key(f"+{FN}", SPACE, SPACE, f"-{FN}")
+    e.run("echo 4 > /sys/class/graphics/fb1/blank; sleep 1.5"); off = e.shot(f"{SHOTS}/monitor-off.png"); ok("screen off", rgb(off, 10, 21) == (8, 16, 16), rgb(off, 10, 21))
+    e.run("echo 0 > /sys/class/graphics/fb1/blank; sleep 1.5"); fb1(e, GREEN); ok("and on", near(rgb(e.shot(f"{SHOTS}/monitor-on.png"), 40, 90), GREEN))
+    e.key(K8, X, X, C_, ESC); e.run("sleep 5"); w, h = map(int, e.run("cat /sys/class/graphics/fb1/virtual_size").split(",")); ok("another mode", (w, h) != (1280, 720), (w, h))
+    fb1(e, BLUE); ok("shows it", near(rgb(e.shot(f"{SHOTS}/monitor-mode.png"), 100, 90), BLUE))
+    e.key(K8, F, F, C_, ESC); time.sleep(3); px = e.shot(f"{SHOTS}/back-to-hdmi.png"); ok("back to HDMI", len(set(px)) > 6)
+    ok("no USB device left", not e.run("ls /sys/kernel/config/usb_gadget"), e.run("find /sys/kernel/config/usb_gadget"))
+    e.key(K8, C_, ESC); e.run("sleep 4"); ok("and to USB again", "fb1" in e.run("ls /dev")); e.run("kill -9 $(pidof zerokvm | tr ' ' '\\n' | sort -n | head -1); sleep 3")
+    ok("killed: all gone", not e.run("ls /sys/kernel/config/usb_gadget; ls /dev | grep fb1; mount | grep functionfs"), e.run("dmesg | tail -5; ps | grep zero"))
+
+def read_text(px, x, y, n):
+    """Text in the big font on the screen, so that the test reads the password as a person does."""
+    src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "../src/font.h")).read()
+    glyphs = {tuple(int(v, 16) for v in m.split(",")): chr(32 + i) for i, m in enumerate(re.findall(r"\{((?:0x..,?){16})\}", src))}
+    back = px[(y - 2) * 320 + x]; out = ""
+    for i in range(n):
+        out += glyphs.get(tuple(sum(0x80 >> b for b in range(8) if px[(y + j) * 320 + x + i * 8 + b] != back) for j in range(16)), "#")
+    return out.strip()
+
+class Phone:
+    def __init__(self):
+        self.p = subprocess.Popen(["node", os.path.join(os.path.dirname(os.path.abspath(__file__)), "phone.mjs")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    def __call__(self, *a):
+        self.p.stdin.write(" ".join(map(str, a)) + "\n"); self.p.stdin.flush(); r = self.p.stdout.readline().strip()
+        ok(f"phone: {a[0]}", r.startswith("ok"), r); return r[3:]
+    def close(self): self.p.stdin.close(); self.p.wait(20)
+
+def phone(e):
+    """A phone's browser logs in, watches and controls, for both kinds of picture."""
+    e.run("echo 0 > /proc/sys/kernel/ctrl-alt-del"); e.app(); e.key(N); e.shot(f"{SHOTS}/phone-off.png"); e.key(K6); e.run("sleep 3")
+    px = e.shot(f"{SHOTS}/phone-on.png"); at, password = read_text(px, 8, 42, 32), read_text(px, 68, 62, 20)
+    ok("address and password", at == "https://10.0.2.15:8443" and re.fullmatch(r"\w{4}-\w{4}-\w{4}", password), (at, password, e.run("cat /tmp/log")))
+    e.key(K4); e.run("(devtool watch >> /tmp/w &); sleep 1; >/tmp/w"); p = Phone()
+    try:
+        p("open", f"https://127.0.0.1:{WEB_PORT}/"); p("login", password); p("picture", 1280)
+        got = tuple(map(int, p("pixel", 80, 400).split())); ok("bar 0", near(got, (191, 191, 191), 14), got)
+        got = tuple(map(int, p("pixel", 880, 400).split())); ok("bar 5", near(got, (191, 0, 0), 14), got)
+        e.shot(f"{SHOTS}/watched.png"); p("take"); typed(e); p("key", "a"); t = typed(e); ok("types", downs(t) == [30], t)
+        p("tap", .5, .5); t = typed(e); ok("taps", ("key", "272", "1") in t and ("key", "272", "0") in t and any(a[:2] == ("abs", "0") and 15500 < int(a[2]) < 17200 for a in t), t)
+        p("shot", f"{SHOTS}/phone-hdmi.png"); e.shot(f"{SHOTS}/phone-controls.png")
+        e.key(K4, H); ok("the device takes over", downs(typed(e)) == [35]); p("watching"); e.key(f"+{FN}", SPACE, SPACE, f"-{FN}")
+        e.run(SIGNAL + "1; sleep 1.5"); t = p("notice"); ok("why no picture", t == "Plug in an HDMI cable", t); e.run(SIGNAL + "0; sleep 2"); p("picture", 1280)
+        e.key(K8, C_, ESC); e.run("sleep 5"); fb1(e, RED, GREEN); p("picture", 1280)
+        for y, want in ((100, RED), (600, GREEN)): got = tuple(map(int, p("pixel", 600, y).split())); ok("USB picture", near(got, want, 14), got)
+        fb1(e, BLUE, GREEN); time.sleep(1.5); got = tuple(map(int, p("pixel", 600, 100).split())); ok("follows", near(got, BLUE, 14), got)
+        e.run("(devtool watch >> /tmp/w &); sleep 1; >/tmp/w"); p("take"); p("key", "b"); t = typed(e); ok("types there too", 48 in downs(t), t); p("shot", f"{SHOTS}/phone-usb.png")
+        e.key(N, K6); time.sleep(1.5); ok("turned off", e.run("pidof zerokvm-web") == "", e.run("ps | grep zero"))
+    finally: p.close()
+
 def noroot(e):
     """Run as a plain user, with sudo refusing."""
     e.run("chmod 666 /dev/fb0 /dev/video0; printf '#!/bin/sh\\nexit 1\\n' > /bin/sudo; chmod 755 /bin/sudo; echo 'u:x:1000:1000::/home:/bin/sh' > /etc/passwd; chmod 777 /home")
     e.app(start=False); e.run("chmod 666 $LV_LINUX_KEYBOARD_DEVICE; (su u -c zerokvm >/tmp/log 2>&1 &); sleep 2"); e.key(K4); time.sleep(1); e.shot(f"{SHOTS}/refused.png")
     ok("still runs, no gadget", e.run("pidof zerokvm") != "" and e.run("ls /sys/kernel/config/usb_gadget") == "")
 
-TESTS = dict(picture=(picture, "pi"), signal=(signal, "pi"), modes=(modes, "pi"), link=(link, "pi"), usb=(usb, "x86"), noroot=(noroot, "x86"))
+TESTS = dict(picture=(picture, "pi"), signal=(signal, "pi"), modes=(modes, "pi"), link=(link, "pi"), usb=(usb, "x86"), monitor=(monitor, "x86"), phone=(phone, "x86"), noroot=(noroot, "x86"))
 
 def one(name):
     fn, arch = TESTS[name]; e = None
     try:
-        e = Emu(name, arch=arch)
+        e = Emu(name, arch=arch, web=name == "phone")
         return True, fn(e) or ""
     except Exception as x:
         try: log = e.run("tail -5 /tmp/log")

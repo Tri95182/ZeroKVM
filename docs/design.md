@@ -5,9 +5,30 @@
 PiKVM is a whole system: its own Linux, web server and USB setup. It would replace Gh0st OS, and it has no
 driver for this screen or keyboard. What carries over is its approach, and three choices here follow it:
 ask the computer for 720p, use an absolute mouse, and make the USB keyboard with the kernel's gadget
-support. No PiKVM code is copied, so this repository is MIT.
+support. No PiKVM code is copied.
 
-## One program in C, linked statically
+## The backbone
+
+    C790 (HDMI) --+                       +--> the device's screen
+                  +--> picture hub (hub) -+
+    USB monitor --+                       +--> zerokvm-web --> phones and laptops
+
+    the device's keys --+
+                        +--> who controls (control) --> root helper --> USB keyboard and two mice
+    phones, laptops ----+
+
+**A source** (`source.h`) hands over a picture, what changed in it, and words for when there is none. Nothing else in the app
+knows which source it has, so another one means one more file.
+
+**The hub** runs one source while anyone looks and rests it when nobody does. A phone keeps it going while Gh0st OS has
+another app in front.
+
+**One controls at a time,** the newest to ask. A change of hands lets go of every key.
+
+**The web page is a separate program,** in Rust, without root. It faces the network, so a fault in it must not reach the
+rest: it gets copies of pictures and may send keys, nothing else. The messages are in [web-link.md](web-link.md).
+
+## The app in C, linked statically
 
 The CardputerZero has 512 MB of memory and four slow cores, and two systems to support. A static program has
 nothing to install, starts at once and is the same file on both.
@@ -40,6 +61,9 @@ that changed are written, because the screen hangs on a slow SPI bus.
 **An absolute mouse.** The app sends where the pointer is, not how far it moved, so it knows the spot, marks it
 and keeps the zoomed view on it. The computer's pointer acceleration doesn't matter.
 
+**A normal mouse beside it.** Some systems take only a mouse that says how far it moved. Both are always plugged in, and
+the menu picks which one is used, so changing it doesn't unplug anything.
+
 **A boot keyboard.** It is the simplest kind of USB keyboard, which firmware screens usually accept. How the
 CardputerZero's Sym keys become symbols assumes a US layout on the computer.
 
@@ -56,8 +80,26 @@ removes the USB device, and the computer sees a keyboard unplugged.
 Only `src/platform.c` knows: where the screen and keyboard are, which both systems name in the environment, and
 Gh0st OS's messages (pause, resume, keep awake). When paused, the app lets go of the camera port and the screen.
 
-## Next: seeing it from a browser
+## The USB monitor
 
-That is the biggest thing PiKVM has and this doesn't. PiKVM's uStreamer could do it as a separate program. It is GPLv3,
-and only one program can read the C790 at a time, so the app would have to take its picture from uStreamer.
-It would need a login from the start, since whoever reaches the page controls the computer.
+**DisplayLink, since drivers for it exist.** A computer sends no picture over USB by itself. Linux has a driver built in, and
+Windows and Mac have DisplayLink's. The decoder (`dl.c`) is ported from doominator42's ZeroKVM.
+
+**Root makes the device and never reads from it.** The helper sets up the USB function (FunctionFS) and hands its two files to
+the app. What the computer sends, which could be anything, is read without root, and the decoder is tested with random data.
+
+**Two threads.** FunctionFS files can't be polled for data, so one thread waits for control requests and one for the picture.
+
+**The monitor comes first in the USB device,** before the keyboard, because Linux's driver always sends to endpoint 1.
+
+**Another display mode unplugs and plugs in again.** The computer reads what a monitor can do only then.
+
+## Phone viewing
+
+**JPEG tiles, not video.** Only what changed is sent, sharp text matters more than motion, and every browser shows it with no
+delay for buffering. The chip's H.264 encoder is there if this turns out too slow on the device.
+
+**Shared memory between the two programs.** A 720p picture is 1.8 MB, 30 times a second. The app copies what changed into one of
+three buffers and passes only its number.
+
+**A login from the start.** Whoever reaches the page controls the computer.

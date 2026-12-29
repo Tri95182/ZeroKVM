@@ -1,14 +1,19 @@
 /*
  * ZeroKVM: a pocket KVM. The computer's picture comes in through an
- * HDMI-to-CSI adapter; the CardputerZero's keyboard goes out over USB.
+ * HDMI-to-CSI adapter or as a USB monitor; the CardputerZero's keyboard goes
+ * out over USB. A phone or laptop can watch and control it too.
+ *
+ * This file is the device's own screen and keys, and the loop. The picture
+ * comes from hub.c, control goes through control.c, the page through web.c.
  */
-#include "capture.h"
+#include "control.h"
 #include "draw.h"
 #include "edid.h"
-#include "hid.h"
+#include "hub.h"
 #include "platform.h"
 #include "png.h"
 #include "scale.h"
+#include "web.h"
 
 #include <errno.h>
 #include <linux/input-event-codes.h>
@@ -30,26 +35,32 @@ static const uint16_t WHITE = RGB(240, 240, 240), GREY = RGB(150, 155, 165), DAR
 	ACCENT = RGB(90, 200, 250), GOOD = RGB(90, 220, 120), WARN = RGB(255, 190, 80), SELECT = RGB(30, 70, 110);
 static const int RATES[] = { 10, 20, 30, 50 };
 
-enum page { PAGE_VIEW, PAGE_MENU, PAGE_HELP };
-enum row { ROW_MODE, ROW_RATE, ROW_AWAKE, ROW_CAD, ROW_SAVE, ROW_HELP, ROW_QUIT, ROWS };
-/* Where the keys go. */
-enum control { VIEW, TYPE, MOUSE };
+#define FAR INT64_MAX
+
+enum page { PAGE_VIEW, PAGE_MENU, PAGE_HELP, PAGE_PHONE };
+enum row { ROW_SOURCE, ROW_PHONE, ROW_MODE, ROW_MOUSE, ROW_CAD, ROW_RATE, ROW_AWAKE, ROW_SAVE, ROW_HELP,
+	ROW_QUIT, ROWS };
+#define ROWS_SEEN 7
+/* Where the device's own keys go. */
+enum keys { VIEW, TYPE, MOUSE };
 
 static struct {
-	struct capture cap;
+	struct hub hub;
+	struct web web;
+	struct control control;
 	struct panel panel;
 	struct hid hid;
-	enum control control;
+	enum keys keys;
 	bool fn;
-	/* the pointer, 0 to 1 across the computer's screen */
-	double mx, my;
 	int hold_x, hold_y;		/* pointer keys held: -1, 0, 1 */
 	int64_t move_start, move_last;
 	int kb, link;
 	bool running, paused, dirty, awake_sent;
 	enum page page;
-	int row;
-	int menu_mode;			/* the mode picked in the menu, used once it closes */
+	int row, top;			/* the menu's: picked, and first one seen */
+	int menu_mode;			/* picked in the menu, used once it closes */
+	enum pick menu_pick;
+	bool pending;			/* a new picture waits to be drawn */
 	/* the view: zoom step and its centre, 0 to 1 across the picture */
 	int zoom;
 	double cx, cy;
@@ -58,11 +69,11 @@ static struct {
 	char note[48];
 	/* settings */
 	int preset, rate;
-	bool awake;
+	bool awake, phone;
 	/* figures */
 	bool stats;
 	int drawn, fps;
-	unsigned long fps_frames;
+	unsigned long fps_frames;	/* the source's count at fps_since */
 	int64_t fps_since;
 	double scale_ms;
 	uint16_t canvas[SCREEN_W * SCREEN_H];
@@ -103,6 +114,12 @@ static void load_settings(void)
 			app.rate = v;
 		else if (!strcmp(key, "awake"))
 			app.awake = v;
+		else if (!strcmp(key, "source"))
+			app.hub.pick = v == FROM_USB ? FROM_USB : FROM_HDMI;
+		else if (!strcmp(key, "mouse"))
+			app.control.normal = v;
+		else if (!strcmp(key, "phone"))
+			app.phone = v;
 	}
 	fclose(f);
 }
@@ -118,7 +135,9 @@ static void save_settings(void)
 	f = fopen(tmp, "we");
 	if (!f)
 		return;
-	fprintf(f, "version=1\nmode=%d\nrate=%d\nawake=%d\n", app.preset, app.rate, app.awake);
+	fprintf(f, "version=1\nmode=%d\nrate=%d\nawake=%d\nsource=%d\nmouse=%d\nphone=%d\n", app.preset,
+		app.rate, app.awake, app.hub.pick == FROM_USB ? FROM_USB : FROM_HDMI, app.control.normal,
+		app.phone);
 	if (fclose(f) == 0)
 		rename(tmp, path);
 }
@@ -174,7 +193,7 @@ static struct view current_view(const struct frame *f)
 
 static const struct frame *shown_frame(void)
 {
-	return app.frozen.data ? &app.frozen : cap_frame(&app.cap);
+	return app.frozen.data ? &app.frozen : app.hub.now->frame(app.hub.now);
 }
 
 static void pan(int dx, int dy)
@@ -203,8 +222,8 @@ static void follow_pointer(void)
 	if (!f)
 		return;
 	v = current_view(f);
-	x = app.mx * f->w;
-	y = app.my * f->h;
+	x = app.control.x * f->w;
+	y = app.control.y * f->h;
 	mw = v.sw / 6;
 	mh = v.sh / 6;
 	if (x < v.sx + mw)
@@ -240,7 +259,7 @@ static void freeze(void)
 		unfreeze();
 		return;
 	}
-	f = cap_frame(&app.cap);
+	f = app.hub.now->frame(app.hub.now);
 	copy = f ? malloc((size_t)f->stride * f->h) : NULL;
 	if (!copy)
 		return;
@@ -277,78 +296,14 @@ static void save_picture(void)
 
 static void draw_status(uint16_t *c)
 {
-	const struct capture *cap = &app.cap;
-	const char *title = "", *a = "", *b = "", *d = "";
-	uint16_t col = WHITE;
-	char buf[64];
+	struct words w;
 
+	app.hub.now->words(app.hub.now, &w);
 	fill(c, 0, 0, SCREEN_W, SCREEN_H, DARK);
-	switch (cap->state) {
-	case CAP_NO_DEVICE:
-		title = "No HDMI adapter";
-		col = WARN;
-		switch (cap->hint) {
-		case HINT_CAMERA_MODE:
-		case HINT_NONE:
-			a = "The camera port isn't set up for HDMI.";
-			b = "In the Terminal, run this and restart:";
-			d = "sudo zerokvm-setup on";
-			break;
-		case HINT_CHIP_SILENT:
-			a = "The port is set up, but the adapter";
-			b = "doesn't answer. Power off, then check";
-			d = "both ends of the ribbon cable.";
-			break;
-		case HINT_MEDIA_CONTROLLER:
-			a = "The driver is in media-controller mode.";
-			b = "In the Terminal, run this and restart:";
-			d = "sudo zerokvm-setup on";
-			break;
-		}
-		break;
-	case CAP_NO_CABLE:
-		title = "Plug in an HDMI cable";
-		a = "The adapter is ready.";
-		break;
-	case CAP_NO_SIGNAL:
-		title = "Waiting for a picture";
-		a = "The computer may be asleep, or still";
-		b = "finding this screen. Wake it up, or";
-		d = "choose this display on it.";
-		break;
-	case CAP_UNSUPPORTED:
-		title = "Can't show this mode";
-		col = WARN;
-		if (cap->w > 0) {
-			snprintf(buf, sizeof buf, "The computer sends %dx%d.", cap->w, cap->h);
-			a = buf;
-		} else {
-			a = "The computer sends a mode that is too big.";
-		}
-		b = "Set it to 1280x720 at 60 Hz.";
-		break;
-	case CAP_NO_FRAMES:
-		title = "Signal, but no picture";
-		col = WARN;
-		snprintf(buf, sizeof buf, "The computer sends %dx%d at %.0f Hz.", cap->w, cap->h, cap->hz);
-		a = buf;
-		b = "If that is over 1080p at 50 Hz, lower it.";
-		d = "If not, check the ribbon cable.";
-		break;
-	case CAP_FAILED:
-		title = "Capture failed";
-		col = WARN;
-		a = cap->error;
-		b = "Trying again.";
-		break;
-	case CAP_STREAMING:
-		title = "Starting";
-		break;
-	}
-	text_mid(c, SCREEN_W / 2, 32, BIG, title, col);
-	text_mid(c, SCREEN_W / 2, 64, SMALL, a, WHITE);
-	text_mid(c, SCREEN_W / 2, 80, SMALL, b, WHITE);
-	text_mid(c, SCREEN_W / 2, 96, SMALL, d, !strncmp(d, "sudo", 4) ? ACCENT : WHITE);
+	text_mid(c, SCREEN_W / 2, 32, BIG, w.title, w.trouble ? WARN : WHITE);
+	for (int i = 0; i < 3; i++)
+		text_mid(c, SCREEN_W / 2, 64 + i * 16, SMALL, w.line[i],
+			 !strncmp(w.line[i], "sudo", 4) ? ACCENT : WHITE);
 }
 
 static void draw_chips(uint16_t *c, const char *const label[5])
@@ -389,10 +344,11 @@ static void draw_control(uint16_t *c, const struct frame *f, const struct view *
 		fill(c, (SCREEN_W - w) / 2, 18, w, 16, DARK);
 		text_mid(c, SCREEN_W / 2, 20, SMALL, s, col);
 	}
-	if (app.control == MOUSE && f) {
+	/* With a normal mouse only the computer knows where its pointer is. */
+	if (app.keys == MOUSE && f && !app.control.normal) {
 		/* A ring around the pointer: at this size the computer's own is a few pixels. */
-		int x = v->dx + (int)((app.mx * f->w - v->sx) * v->dw / v->sw);
-		int y = v->dy + (int)((app.my * f->h - v->sy) * v->dh / v->sh);
+		int x = v->dx + (int)((app.control.x * f->w - v->sx) * v->dw / v->sw);
+		int y = v->dy + (int)((app.control.y * f->h - v->sy) * v->dh / v->sh);
 
 		outline(c, x - 6, y - 6, 13, 13, DARK);
 		outline(c, x - 5, y - 5, 11, 11, app.hid.buttons ? WARN : ACCENT);
@@ -415,17 +371,20 @@ static void draw_bars(uint16_t *c, const struct frame *f, const struct view *v)
 	char s[64];
 
 	shade(c, 0, 0, SCREEN_W, 15);
-	snprintf(s, sizeof s, "%dx%d %.0fHz", f->w, f->h, app.cap.hz);
+	if (app.hub.now->hz > 0)
+		snprintf(s, sizeof s, "%dx%d %.0fHz", f->w, f->h, app.hub.now->hz);
+	else
+		snprintf(s, sizeof s, "%dx%d USB", f->w, f->h);
 	text(c, 4, 1, SMALL, s, WHITE);
 	text_mid(c, 175, 1, SMALL, app.frozen.data ? "frozen" : zoom_words(f), app.frozen.data ? WARN : ACCENT);
 	snprintf(s, sizeof s, "%d fps", app.fps);
 	text(c, SCREEN_W - 4 - text_width(SMALL, s), 1, SMALL, s, GREY);
-	if (app.control == TYPE) {
+	if (app.keys == TYPE) {
 		shade(c, 0, SCREEN_H - 15, SCREEN_W, 15);
 		text_mid(c, SCREEN_W / 2, SCREEN_H - 13, SMALL,
 			 "Keys go to the computer. Fn+Space: mouse, view", WHITE);
 	} else {
-		draw_chips(c, app.control == MOUSE ? mouse : view);
+		draw_chips(c, app.keys == MOUSE ? mouse : view);
 	}
 	if (app.zoom > 0) {
 		/* Where the view is in the whole picture. */
@@ -438,33 +397,95 @@ static void draw_bars(uint16_t *c, const struct frame *f, const struct view *v)
 	}
 }
 
+static const char *const picks[] = { "HDMI", "USB cable", "demo" };
+
 static void draw_menu(uint16_t *c)
 {
 	static const char *const names[ROWS] = {
-		"Ask computer for", "Frames a second", "Keep screen on", "Send Ctrl+Alt+Del",
-		"Save picture", "Keys", "Quit",
+		"Picture from", "Phone viewing", "Ask computer for", "Mouse", "Send Ctrl+Alt+Del",
+		"Frames a second", "Keep screen on", "Save picture", "Keys", "Quit",
 	};
 
+	if (app.row < app.top)
+		app.top = app.row;
+	if (app.row >= app.top + ROWS_SEEN)
+		app.top = app.row - ROWS_SEEN + 1;
 	shade(c, 0, 0, SCREEN_W, SCREEN_H);
 	fill(c, 24, 4, 272, 148, DARK);
 	outline(c, 24, 4, 272, 148, GREY);
-	for (int i = 0; i < ROWS; i++) {
-		int y = 7 + i * 20;
+	for (int i = app.top; i < app.top + ROWS_SEEN; i++) {
+		int y = 7 + (i - app.top) * 20;
 		char v[32] = "";
 
-		if (i == ROW_MODE)
+		if (i == ROW_SOURCE)
+			snprintf(v, sizeof v, "< %s >", picks[app.menu_pick]);
+		else if (i == ROW_PHONE)
+			strcpy(v, app.phone ? "on" : "off");
+		else if (i == ROW_MODE)
 			snprintf(v, sizeof v, "< %s %dHz >", edid_modes[app.menu_mode].label,
 				 edid_modes[app.menu_mode].hz);
+		else if (i == ROW_MOUSE)
+			strcpy(v, app.control.normal ? "< normal >" : "< exact >");
 		else if (i == ROW_RATE)
 			snprintf(v, sizeof v, "< %d >", RATES[app.rate]);
 		else if (i == ROW_AWAKE)
 			strcpy(v, app.awake ? "< yes >" : "< no >");
 		if (i == app.row)
-			fill(c, 26, y, 268, 19, SELECT);
+			fill(c, 26, y, 264, 19, SELECT);
 		text(c, 32, y + 1, BIG, names[i], WHITE);
-		text(c, 288 - text_width(SMALL, v), y + 3, SMALL, v, ACCENT);
+		text(c, 286 - text_width(SMALL, v), y + 3, SMALL, v, ACCENT);
 	}
+	/* How far down the list this is. */
+	fill(c, 292, 7 + app.top * 140 / ROWS, 2, 140 * ROWS_SEEN / ROWS, GREY);
 	draw_chips(c, (const char *const[5]){ "Back", "<", "Select", ">", "Close" });
+}
+
+static void draw_phone(uint16_t *c)
+{
+	const struct web *w = &app.web;
+	uint16_t col;
+	char s[96];
+
+	fill(c, 0, 0, SCREEN_W, SCREEN_H, DARK);
+	text(c, 8, 5, BIG, "Phone viewing", WHITE);
+	snprintf(s, sizeof s, w->viewers ? "%d watching" : "nobody watching", w->viewers);
+	if (w->state == WEB_UP)
+		text(c, SCREEN_W - 8 - text_width(SMALL, s), 7, SMALL, s, w->viewers ? GOOD : GREY);
+	switch (w->state) {
+	case WEB_OFF:
+		text(c, 8, 34, SMALL, "See and control the computer from a phone", WHITE);
+		text(c, 8, 50, SMALL, "or laptop on the same Wi-Fi.", WHITE);
+		text(c, 8, 74, SMALL, "Press 6 to turn it on.", ACCENT);
+		break;
+	case WEB_STARTING:
+		text(c, 8, 34, SMALL, "Starting...", WHITE);
+		break;
+	case WEB_FAILED:
+		text(c, 8, 34, SMALL, "It can't run:", WARN);
+		text(c, 8, 50, SMALL, w->error, WHITE);
+		text(c, 8, 74, SMALL, "Press 6 to turn it off.", ACCENT);
+		break;
+	case WEB_UP:
+		if (!w->address[0]) {
+			text(c, 8, 34, SMALL, "Connect this device to Wi-Fi first.", WARN);
+			break;
+		}
+		text(c, 8, 28, SMALL, "Open in a browser on the same Wi-Fi:", GREY);
+		text(c, 8, 42, BIG, w->address, ACCENT);
+		text(c, 8, 64, SMALL, "Password:", GREY);
+		if (w->password[0])
+			text(c, 68, 62, BIG, w->password, WHITE);
+		else
+			text(c, 68, 64, SMALL, "the one from before. 5 makes a new one", WHITE);
+		text(c, 8, 86, SMALL, "The browser warns the first time. This is", GREY);
+		text(c, 8, 99, SMALL, "right if its SHA-256 fingerprint starts with", GREY);
+		text(c, 8, 112, SMALL, w->fingerprint, WHITE);
+		snprintf(s, sizeof s, "Keys: %s", hid_words(&col));
+		text(c, 8, 132, SMALL, s, col);
+		break;
+	}
+	draw_chips(c, (const char *const[5]){ "Back", w->state == WEB_UP ? "New pass" : NULL,
+		app.phone ? "Turn off" : "Turn on", NULL, "Close" });
 }
 
 static void draw_help(uint16_t *c)
@@ -478,7 +499,7 @@ static void draw_help(uint16_t *c)
 		{ "W, Space", "view: whole picture, freeze" },
 		{ "S, Enter", "view: save picture, bars" },
 		{ "Fn+Alt, then key", "type: Windows or Cmd key" },
-		{ "8, H, Esc", "menu, this page, back or quit" },
+		{ "8, H, N, Esc", "menu, this page, phone, back or quit" },
 	};
 
 	fill(c, 0, 0, SCREEN_W, SCREEN_H, DARK);
@@ -493,10 +514,13 @@ static void draw(void)
 {
 	uint16_t *c = app.canvas;
 	int64_t t = now_ms();
-	const struct frame *f = app.page == PAGE_HELP ? NULL : shown_frame();
+	bool covered = app.page == PAGE_HELP || app.page == PAGE_PHONE;
+	const struct frame *f = covered ? NULL : shown_frame();
 
 	if (app.page == PAGE_HELP) {
 		draw_help(c);
+	} else if (app.page == PAGE_PHONE) {
+		draw_phone(c);
 	} else if (f) {
 		struct view v = current_view(f);
 		struct timespec a, b;
@@ -510,21 +534,30 @@ static void draw(void)
 		app.drawn++;
 		if (app.page == PAGE_VIEW && (t < app.bar_until || app.frozen.data))
 			draw_bars(c, f, &v);
-		if (app.page == PAGE_VIEW && app.control != VIEW)
+		if (app.page == PAGE_VIEW && app.keys != VIEW)
 			draw_control(c, f, &v);
 	} else {
 		draw_status(c);
-		if (app.control == TYPE)	/* a computer may need a key to wake up */
+		if (app.keys == TYPE)	/* a computer may need a key to wake up */
 			draw_control(c, NULL, NULL);
-		if (app.control == TYPE)
+		if (app.keys == TYPE)
 			text_mid(c, SCREEN_W / 2, SCREEN_H - 13, SMALL,
 				 "Keys go to the computer. Fn+Space: back", WHITE);
 		else
-			draw_chips(c, (const char *const[5]){ "Type", NULL,
-				app.cap.state == CAP_NO_DEVICE ? "Demo" : NULL, NULL, "Menu" });
+			draw_chips(c, (const char *const[5]){ "Type",
+				app.hub.now->absent ? "Use USB" : NULL,
+				app.hub.now->absent ? "Demo" : NULL, NULL, "Menu" });
 	}
-	if (!app.frozen.data)
-		cap_frame_done(&app.cap);
+	if (f && !app.frozen.data)
+		app.hub.now->done(app.hub.now);
+	if (app.web.viewers && !covered && app.page != PAGE_MENU) {
+		/* Never without the person at the device knowing. */
+		const char *s = app.control.owner == WEB ? "phone in control" : "phone watching";
+		int w = text_width(SMALL, s) + 8;
+
+		fill(c, 4, 19, w, 15, DARK);
+		text(c, 8, 20, SMALL, s, app.control.owner == WEB ? WARN : GOOD);
+	}
 	if (app.page == PAGE_MENU)
 		draw_menu(c);
 	if (t < app.note_until) {
@@ -536,35 +569,76 @@ static void draw(void)
 	}
 	panel_show(&app.panel, c);
 	app.last_draw = t;
-	app.dirty = false;
+	app.dirty = app.pending = false;
 }
 
 /* --- keys ----------------------------------------------------------------- */
 
-static void set_control(enum control to)
+/* Root is asked for here, the first time, not when the app opens. */
+static void start_usb(void)
 {
-	if (to == app.control)
+	hid_start(&app.hid, app.hub.pick == FROM_USB);
+}
+
+static void set_keys(enum keys to)
+{
+	if (to == app.keys)
 		return;
 	hid_release(&app.hid);
 	app.hold_x = app.hold_y = 0;
-	app.control = to;
+	app.keys = to;
 	app.bar_until = now_ms() + BAR_MS;
 	app.dirty = true;
-	if (to != VIEW) {
-		unfreeze();
-		/* Root is asked for here, the first time, not when the app opens. */
-		hid_start(&app.hid);
+	if (to == VIEW) {
+		control_leave(&app.control, DEVICE);
+		return;
 	}
-	if (to == MOUSE)	/* so the ring and the computer's pointer agree */
-		hid_mouse(&app.hid, app.mx, app.my, 0);
+	control_take(&app.control, DEVICE);
+	unfreeze();
+	start_usb();
+	if (to == MOUSE && !app.control.normal)	/* so the ring and the computer's pointer agree */
+		hid_mouse(&app.hid, app.control.x, app.control.y, 0);
 }
 
-static void next_control(void)
+static void next_keys(void)
 {
-	bool live = app.cap.state == CAP_STREAMING;
-
 	/* Without a picture there is nothing to point at. */
-	set_control(app.control == VIEW ? TYPE : app.control == TYPE && live ? MOUSE : VIEW);
+	set_keys(app.keys == VIEW ? TYPE : app.keys == TYPE && app.hub.now->live ? MOUSE : VIEW);
+}
+
+/* Take the picture from somewhere else, or in another mode. */
+static void use_source(enum pick pick, int mode)
+{
+	bool usb = pick == FROM_USB, was_usb = app.hub.pick == FROM_USB;
+
+	unfreeze();
+	app.preset = mode;
+	/* The computer reads what a USB monitor can do when it is plugged in: do that again. */
+	if (usb || was_usb) {
+		usbmon_detach(&app.hub.usb);
+		hid_stop(&app.hid);
+	}
+	if (pick != app.hub.pick)
+		hub_pick(&app.hub, pick, mode);
+	else
+		app.hub.now->set_mode(app.hub.now, mode);
+	if (usb || (was_usb && (app.keys != VIEW || app.phone)))
+		start_usb();
+	app.bar_until = now_ms() + BAR_MS;
+	app.dirty = true;
+}
+
+static void set_phone(bool on)
+{
+	app.phone = on;
+	if (on) {
+		web_start(&app.web);
+		start_usb();
+	} else {
+		web_stop(&app.web);
+		control_leave(&app.control, WEB);
+	}
+	save_settings();
 }
 
 /* Move the pointer while its keys are held: slow at first, then faster. */
@@ -583,11 +657,16 @@ static void move_pointer(int64_t t)
 	if (t == app.move_start)
 		step = 1;
 	app.move_last = t;
-	app.mx = clampd(app.mx + app.hold_x * step * v.sw / v.dw / f->w, 0, 1);
-	app.my = clampd(app.my + app.hold_y * step * v.sh / v.dh / f->h, 0, 1);
-	hid_mouse(&app.hid, app.mx, app.my, 0);
+	control_point(&app.control, app.control.x + app.hold_x * step * v.sw / v.dw / f->w,
+		      app.control.y + app.hold_y * step * v.sh / v.dh / f->h, 0, f->w, f->h);
 	follow_pointer();
 	app.dirty = true;
+}
+
+/* A button or the wheel, where the pointer is. */
+static void point_here(int wheel)
+{
+	control_point(&app.control, app.control.x, app.control.y, wheel, 0, 0);
 }
 
 static bool mouse_key(int code, int value)
@@ -607,7 +686,7 @@ static bool mouse_key(int code, int value)
 	case KEY_R:
 	case KEY_V:
 		if (value)
-			hid_mouse(&app.hid, app.mx, app.my, code == KEY_R ? 1 : -1);
+			point_here(code == KEY_R ? 1 : -1);
 		return true;
 	default:
 		return false;
@@ -616,7 +695,7 @@ static bool mouse_key(int code, int value)
 		return true;
 	if (button) {
 		app.hid.buttons = value ? app.hid.buttons | button : app.hid.buttons & ~button;
-		hid_mouse(&app.hid, app.mx, app.my, 0);
+		point_here(0);
 		app.dirty = true;
 		return true;
 	}
@@ -638,18 +717,21 @@ static bool mouse_key(int code, int value)
 static void close_menu(void)
 {
 	app.page = PAGE_VIEW;
-	if (app.menu_mode != app.preset) {
-		app.preset = app.menu_mode;
-		unfreeze();
-		cap_set_preset(&app.cap, app.preset);
-		note("Asking the computer to switch");
+	if (app.menu_pick != app.hub.pick || app.menu_mode != app.preset) {
+		if (app.menu_pick == app.hub.pick)
+			note("Asking the computer to switch");
+		use_source(app.menu_pick, app.menu_mode);
 	}
 	save_settings();
 }
 
 static void menu_change(int step)
 {
-	if (app.row == ROW_MODE)
+	if (app.row == ROW_SOURCE)
+		app.menu_pick = app.menu_pick == FROM_HDMI ? FROM_USB : FROM_HDMI;
+	else if (app.row == ROW_MOUSE)
+		app.control.normal = !app.control.normal;
+	else if (app.row == ROW_MODE)
 		app.menu_mode = (app.menu_mode + step + EDID_MODES) % EDID_MODES;
 	else if (app.row == ROW_RATE)
 		app.rate = (app.rate + step + 4) % 4;
@@ -682,7 +764,7 @@ static void menu_key(int code)
 	case KEY_6:
 		if (app.row == ROW_CAD) {
 			close_menu();
-			hid_start(&app.hid);
+			start_usb();
 			if (app.hid.state >= HID_ASLEEP) {
 				hid_ctrl_alt_del(&app.hid);
 				note("Sent Ctrl+Alt+Del");
@@ -691,6 +773,9 @@ static void menu_key(int code)
 
 				note(hid_words(&col));
 			}
+		} else if (app.row == ROW_PHONE) {
+			close_menu();
+			app.page = PAGE_PHONE;
 		} else if (app.row == ROW_SAVE) {
 			close_menu();
 			save_picture();
@@ -712,6 +797,26 @@ static void menu_key(int code)
 	}
 }
 
+static void phone_key(int code)
+{
+	switch (code) {
+	case KEY_5:
+		if (app.web.state == WEB_UP)
+			web_new_password(&app.web);
+		break;
+	case KEY_6:
+	case KEY_ENTER:
+		set_phone(!app.phone);
+		break;
+	case KEY_ESC:
+	case KEY_4:
+	case KEY_8:
+	case KEY_N:
+		app.page = PAGE_VIEW;
+		break;
+	}
+}
+
 static void on_key(int code, int value)
 {
 	bool pan_key = code == KEY_UP || code == KEY_DOWN || code == KEY_LEFT || code == KEY_RIGHT ||
@@ -721,16 +826,16 @@ static void on_key(int code, int value)
 		app.fn = value != 0;
 	if (app.fn && code == KEY_SPACE && app.page == PAGE_VIEW) {
 		if (value == 1)
-			next_control();
+			next_keys();
 		return;
 	}
-	if (app.control == TYPE && app.page == PAGE_VIEW) {
+	if (app.keys == TYPE && app.page == PAGE_VIEW) {
 		/* Repeats are the computer's own business. */
 		if (value != 2)
 			hid_key(&app.hid, code, value);
 		return;
 	}
-	if (app.control == MOUSE && app.page == PAGE_VIEW && mouse_key(code, value))
+	if (app.keys == MOUSE && app.page == PAGE_VIEW && mouse_key(code, value))
 		return;
 	if (value == 0 || (value == 2 && !pan_key))
 		return;
@@ -742,36 +847,48 @@ static void on_key(int code, int value)
 		menu_key(code);
 		return;
 	}
+	if (app.page == PAGE_PHONE) {
+		phone_key(code);
+		return;
+	}
 	if (app.page == PAGE_HELP) {
 		app.page = PAGE_VIEW;
 		return;
 	}
 	switch (code) {
 	case KEY_ESC:
-		if (app.control == MOUSE)
-			set_control(VIEW);
+		if (app.keys == MOUSE)
+			set_keys(VIEW);
 		else
 			app.running = false;
 		return;
 	case KEY_4:
-		set_control(TYPE);
+		set_keys(TYPE);
 		return;
 	case KEY_8:
-		hid_release(&app.hid);
+		if (app.control.owner == DEVICE)
+			hid_release(&app.hid);
 		app.hold_x = app.hold_y = 0;
 		app.page = PAGE_MENU;
 		app.menu_mode = app.preset;
+		app.menu_pick = app.hub.pick;
 		return;
 	case KEY_H:
 	case KEY_HELP:
 		app.page = PAGE_HELP;
 		return;
+	case KEY_N:
+		app.page = PAGE_PHONE;
+		return;
 	}
 	if (!shown_frame()) {
-		if (code == KEY_6 && app.cap.state == CAP_NO_DEVICE) {
-			cap_close(&app.cap);
-			cap_init(&app.cap, app.preset, true);
-			app.bar_until = now_ms() + BAR_MS;
+		if (code == KEY_6 && app.hub.now->absent)
+			use_source(FROM_DEMO, app.preset);
+		else if (code == KEY_6 && app.hub.pick == FROM_USB && app.hid.state == HID_FAILED)
+			start_usb();
+		if (code == KEY_5 && app.hub.now->absent) {
+			use_source(FROM_USB, app.preset);
+			save_settings();
 		}
 		return;
 	}
@@ -780,11 +897,11 @@ static void on_key(int code, int value)
 	case KEY_7:
 		app.zoom += code == KEY_7 ? 1 : app.zoom > 0 ? -1 : 0;
 		current_view(shown_frame());	/* holds it to the last step */
-		if (app.control == MOUSE)
+		if (app.keys == MOUSE)
 			follow_pointer();
 		break;
 	case KEY_6:
-		set_control(app.control == MOUSE ? VIEW : MOUSE);
+		set_keys(app.keys == MOUSE ? VIEW : MOUSE);
 		break;
 	case KEY_W:
 		app.zoom = 0;
@@ -814,7 +931,7 @@ static void on_key(int code, int value)
 static void update_awake(void)
 {
 	/* Only a live picture keeps the screen on, never a waiting screen. */
-	bool want = app.awake && app.cap.state == CAP_STREAMING && !app.paused;
+	bool want = app.awake && app.hub.now->live && !app.paused;
 
 	if (want != app.awake_sent)
 		link_send(app.link, want ? "awake\t1" : "awake\t0");
@@ -825,12 +942,13 @@ static void on_link(enum link_msg m)
 {
 	switch (m) {
 	case LINK_PAUSE:
-		/* Behind another app: free the camera port and its memory. */
+		/* Behind another app: free the camera port and its memory, unless a phone looks. */
 		app.paused = true;
-		hid_release(&app.hid);
+		if (app.control.owner == DEVICE)
+			hid_release(&app.hid);
 		app.hold_x = app.hold_y = 0;
 		app.fn = false;
-		cap_stop(&app.cap);
+		hub_watch(&app.hub, false, app.web.viewers);
 		if (app.kb >= 0)
 			close(app.kb);
 		app.kb = -1;
@@ -839,6 +957,7 @@ static void on_link(enum link_msg m)
 		break;
 	case LINK_RESUME:
 		app.paused = false;
+		hub_watch(&app.hub, true, app.web.viewers);
 		app.kb = keyboard_open();
 		app.panel.stale = true;
 		app.dirty = true;
@@ -855,14 +974,127 @@ static void count_fps(int64_t t)
 {
 	if (t - app.fps_since < 1000)
 		return;
-	app.fps = (int)((app.cap.frames - app.fps_frames) * 1000.0 / (t - app.fps_since) + 0.5);
+	if (app.hub.now->frames < app.fps_frames)	/* another source, which starts at 0 */
+		app.fps_frames = 0;
+	app.fps = (int)((app.hub.now->frames - app.fps_frames) * 1000.0 / (t - app.fps_since) + 0.5);
 	if (app.stats)
 		fprintf(stderr, "zerokvm: in %d fps, drawn %d, %.2f ms each\n", app.fps, app.drawn,
 			app.drawn ? app.scale_ms / app.drawn : 0);
-	app.fps_frames = app.cap.frames;
+	app.fps_frames = app.hub.now->frames;
 	app.fps_since = t;
 	app.drawn = 0;
 	app.scale_ms = 0;
+}
+
+/* The source had something to say; news if it changed anything. */
+static void on_source(bool news)
+{
+	static const struct source *last;
+	static bool was_live;
+	static uint32_t serial;
+	struct source *s = app.hub.now;
+	const struct frame *f;
+
+	if (s != last || s->live != was_live) {
+		app.dirty = true;
+		if (s->live)
+			app.bar_until = now_ms() + BAR_MS;
+	}
+	if (s != last)
+		serial = 0;
+	last = s;
+	was_live = s->live;
+	if (!s->live) {
+		app.dirty |= news;	/* other words, maybe */
+		return;
+	}
+	f = s->frame(s);
+	if (!f || f->serial == serial)
+		return;
+	serial = f->serial;
+	web_changed(&app.web, f);
+	if (!app.frozen.data && app.page != PAGE_HELP && app.page != PAGE_PHONE)
+		app.pending = true;
+}
+
+/* What someone on the page did. */
+static void on_web(const struct web_msg *m)
+{
+	const struct frame *f;
+
+	switch (m->what) {
+	case WEB_NEWS:
+		hub_watch(&app.hub, !app.paused, app.web.viewers);
+		if (!app.web.viewers)
+			control_leave(&app.control, WEB);
+		app.dirty = true;
+		return;
+	case WEB_TAKE:
+		if (app.keys != VIEW) {
+			set_keys(VIEW);
+			note("The phone took control");
+		}
+		control_take(&app.control, WEB);
+		start_usb();
+		app.dirty = true;
+		return;
+	case WEB_LEAVE:
+		app.dirty |= control_leave(&app.control, WEB);
+		return;
+	default:
+		break;
+	}
+	if (app.control.owner != WEB)
+		return;
+	switch (m->what) {
+	case WEB_KEY:
+		hid_usage(&app.hid, m->n[0], m->n[1]);
+		break;
+	case WEB_POINT:
+		f = app.hub.now->frame(app.hub.now);
+		app.hid.buttons = m->n[2];
+		control_point(&app.control, m->n[0] / 32767.0, m->n[1] / 32767.0, m->n[3],
+			      f ? f->w : 0, f ? f->h : 0);
+		break;
+	case WEB_MOVE:
+		app.hid.buttons = m->n[2];
+		hid_move(&app.hid, m->n[0], m->n[1], m->n[3]);
+		break;
+	default:
+		hid_release(&app.hid);
+	}
+}
+
+/* Tell the page what changed. Returns when to look again. */
+static int64_t update_web(int64_t t)
+{
+	struct source *s = app.hub.now;
+	const struct frame *f;
+	int64_t due;
+	uint16_t col;
+
+	if (app.web.fd < 0)
+		return FAR;
+	web_owner(&app.web, app.control.owner);
+	web_keys(&app.web, app.hid.state, hid_words(&col));
+	if (!app.web.viewers)
+		return FAR;
+	if (!s->live) {
+		struct words w;
+
+		s->words(s, &w);
+		web_status(&app.web, &w);
+		return FAR;
+	}
+	due = web_due(&app.web, t);
+	if (due)
+		return due;
+	f = s->frame(s);
+	if (!f)		/* a new mode, and its first picture is still to come */
+		return FAR;
+	web_send(&app.web, f, t);
+	s->done(s);
+	return web_due(&app.web, t);
 }
 
 int main(int argc, char **argv)
@@ -875,7 +1107,7 @@ int main(int argc, char **argv)
 		if (!strcmp(argv[i], "--demo")) {
 			demo = 1;
 		} else if (!strcmp(argv[i], "--usb-helper")) {
-			return usb_helper_main();
+			return usb_helper_main(i + 1 < argc && !strcmp(argv[i + 1], "monitor"));
 		} else if (!strcmp(argv[i], "--stats")) {
 			app.stats = true;
 		} else if (!strcmp(argv[i], "--edid") && i + 1 < argc) {
@@ -896,6 +1128,7 @@ int main(int argc, char **argv)
 	sigaddset(&set, SIGINT);
 	sigaddset(&set, SIGHUP);
 	sigaddset(&set, SIGCONT);
+	sigaddset(&set, SIGCHLD);
 	sigprocmask(SIG_BLOCK, &set, NULL);
 	sigs = signalfd(-1, &set, SFD_CLOEXEC | SFD_NONBLOCK);
 
@@ -906,37 +1139,46 @@ int main(int argc, char **argv)
 	if (app.kb < 0)
 		fprintf(stderr, "zerokvm: no keyboard\n");
 	app.link = link_open();
-	cap_init(&app.cap, app.preset, demo);
 	hid_init(&app.hid);
-	app.cx = app.cy = app.mx = app.my = 0.5;
+	web_init(&app.web);
+	hub_init(&app.hub, demo ? FROM_DEMO : app.hub.pick, app.preset, &app.hid);
+	app.control.hid = &app.hid;
+	app.cx = app.cy = app.control.x = app.control.y = 0.5;
 	app.running = app.dirty = true;
 	app.bar_until = now_ms() + BAR_MS;
 	app.fps_since = now_ms();
+	if (app.hub.pick == FROM_USB || app.phone)
+		start_usb();
+	if (app.phone)
+		web_start(&app.web);
 
 	while (app.running) {
-		struct pollfd p[5] = {
+		struct source *src = app.hub.now;
+		struct pollfd p[6] = {
 			{ .fd = sigs, .events = POLLIN },
 			{ .fd = app.kb, .events = POLLIN },
 			{ .fd = app.link, .events = POLLIN },
 			{ .fd = -1 },
 			{ .fd = app.hid.fd, .events = POLLIN },
+			{ .fd = app.web.fd, .events = POLLIN },
 		};
-		int64_t t = now_ms(), next = -1, frame_gap = 1000 / RATES[app.rate];
-		bool fresh = false;
+		int64_t t = now_ms(), next = FAR, due, frame_gap = 1000 / RATES[app.rate] - 4;
 
+		if (hub_busy(&app.hub)) {
+			if (t >= src->next_ms)
+				on_source(src->tick(src));
+			if (src->next_ms < next)
+				next = src->next_ms;
+			p[3].fd = src->wait(src, &p[3].events);
+			if (app.keys != VIEW || app.phone || app.hub.pick == FROM_USB)
+				app.dirty |= hid_tick(&app.hid);
+		}
+		if (app.keys == MOUSE && !src->live && !app.paused)
+			set_keys(VIEW);
+		due = update_web(t);
+		if (due < next)
+			next = due;
 		if (!app.paused) {
-			enum cap_state was = app.cap.state;
-
-			if (cap_tick(&app.cap))
-				fresh = true;
-			if (app.cap.state != was) {
-				app.dirty = true;
-				if (app.cap.state == CAP_STREAMING)
-					app.bar_until = t + BAR_MS;
-			}
-			next = app.cap.next_tick_ms;
-			p[3].events = cap_events(&app.cap);
-			p[3].fd = p[3].events ? app.cap.fd : -1;
 			/* Bars and notes going away need one more draw. */
 			if ((bar_was && t >= bar_was) || (note_was && t >= note_was))
 				app.dirty = true;
@@ -946,25 +1188,23 @@ int main(int argc, char **argv)
 				next = bar_was;
 			if (note_was && note_was < next)
 				next = note_was;
-			if (app.control != VIEW)
-				app.dirty |= hid_tick(&app.hid);
 			if (app.hold_x || app.hold_y) {
 				if (t - app.move_last >= 15)
 					move_pointer(t);
 				if (next > app.move_last + 16)
 					next = app.move_last + 16;
 			}
+			if (app.pending && t - app.last_draw >= frame_gap)
+				app.dirty = true;
+			else if (app.pending && next > app.last_draw + frame_gap)
+				next = app.last_draw + frame_gap;
 		}
-		if (app.cap.demo && fresh && !app.frozen.data && app.page != PAGE_HELP)
-			app.dirty = true;
 		update_awake();
-		if (app.control == MOUSE && app.cap.state != CAP_STREAMING && !app.paused)
-			set_control(VIEW);
 		if (app.dirty && !app.paused)
 			draw();
 
 		t = now_ms();
-		if (poll(p, 5, next < 0 ? -1 : next > t ? (int)(next - t) : 0) < 0) {
+		if (poll(p, 6, next == FAR ? -1 : next <= t ? 0 : next - t > 60000 ? 60000 : (int)(next - t)) < 0) {
 			if (errno != EINTR)
 				break;
 			continue;
@@ -973,10 +1213,14 @@ int main(int argc, char **argv)
 			struct signalfd_siginfo si;
 
 			while (read(sigs, &si, sizeof si) == sizeof si) {
-				if (si.ssi_signo != SIGCONT)
-					app.running = false;
-				else
+				if (si.ssi_signo == SIGCHLD) {
+					hid_reap(&app.hid);
+					web_reap(&app.web);
+				} else if (si.ssi_signo == SIGCONT) {
 					app.panel.stale = app.dirty = true;
+				} else {
+					app.running = false;
+				}
 			}
 		}
 		if (p[2].revents)
@@ -994,22 +1238,27 @@ int main(int argc, char **argv)
 		}
 		if (p[4].revents && p[4].fd == app.hid.fd && hid_ready(&app.hid)) {
 			app.dirty = true;
-			if (app.control == MOUSE)
-				hid_mouse(&app.hid, app.mx, app.my, 0);
+			if (app.hid.ep0 >= 0) {
+				usbmon_attach(&app.hub.usb, app.hid.ep0, app.hid.bulk);
+				app.hid.ep0 = app.hid.bulk = -1;
+			}
+			if (app.hid.fd < 0)
+				usbmon_detach(&app.hub.usb);
+			if (app.keys == MOUSE && !app.control.normal)
+				hid_mouse(&app.hid, app.control.x, app.control.y, 0);
 		}
-		if (p[3].revents && !app.paused && p[3].fd == app.cap.fd &&
-		    cap_ready(&app.cap, p[3].revents)) {
-			/* A 60 Hz source is drawn every second frame at 30 a second. */
-			if (app.cap.state != CAP_STREAMING ||
-			    (!app.frozen.data && app.page != PAGE_HELP &&
-			     now_ms() - app.last_draw >= frame_gap - 4))
-				app.dirty = true;
-		}
+		if (p[5].revents)
+			for (struct web_msg m; web_read(&app.web, &m); )
+				on_web(&m);
+		/* A key may just have changed the source. */
+		if (p[3].revents && hub_busy(&app.hub) && src == app.hub.now)
+			on_source(src->ready(src, p[3].revents));
 		count_fps(now_ms());
 	}
 
+	web_stop(&app.web);
+	app.hub.now->close(app.hub.now);
 	hid_stop(&app.hid);
-	cap_close(&app.cap);
 	unfreeze();
 	panel_close(&app.panel);
 	return 0;

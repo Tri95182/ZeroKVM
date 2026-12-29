@@ -15,3 +15,6 @@ struct edid_mode {
 #define EDID_SIZE 256
 extern const struct edid_mode edid_modes[EDID_MODES];
 void edid_build(int preset, uint8_t out[EDID_SIZE]);
+/* The same for the USB monitor: one block, since the HDMI extras mean nothing there. */
+#define EDID_USB_SIZE 128
+void edid_build_usb(int preset, uint8_t out[EDID_USB_SIZE]);

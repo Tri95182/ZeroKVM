@@ -7,9 +7,10 @@ import base64, os, re, socket, struct, subprocess, time, zlib
 
 RIG = os.environ.get("RIG", "/tmp/rig")
 FW = os.environ.get("RPIFW", "/tmp/rpifw")
+WEB_PORT = 28443        # on this machine, for the emulated PC's phone viewing
 
 class Emu:
-    def __init__(self, name="a", cma="64M", arch="pi"):
+    def __init__(self, name="a", cma="64M", arch="pi", web=False):
         self.sock = f"{RIG}/ser-{name}"
         if os.path.exists(self.sock): os.unlink(self.sock)
         serial = ["-display", "none", "-monitor", "none", "-serial", f"unix:{self.sock},server=on,wait=on"]
@@ -19,7 +20,8 @@ class Emu:
                 "bcm2708_fb.fbwidth=320 bcm2708_fb.fbheight=170 bcm2708_fb.fbdepth=16 vt.global_cursor_default=0 loglevel=3"]
         else:               # Ubuntu's kernel with dummy_hcd: a USB device port wired to its own host
             cmd = ["qemu-system-x86_64", "-m", "1024", "-smp", "2", "-initrd", f"{RIG}/initrd-x86.gz",
-                "-kernel", f"{RIG}/ub/x/boot/vmlinuz-6.8.0-163-generic", "-append", "console=ttyS0 rdinit=/init vt.global_cursor_default=0 loglevel=3"]
+                "-kernel", f"{RIG}/ub/x/boot/vmlinuz-6.8.0-163-generic", "-append", "console=ttyS0 rdinit=/init vt.global_cursor_default=0 loglevel=3",
+                "-nic", "user,model=virtio-net-pci" + (f",hostfwd=tcp:127.0.0.1:{WEB_PORT}-:8443" if web else "")]
         self.p = subprocess.Popen(cmd + serial, stderr=subprocess.DEVNULL)
         for _ in range(100):
             if os.path.exists(self.sock): break
