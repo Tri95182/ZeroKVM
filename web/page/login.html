@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0b0e11">
+<title>ZeroKVM</title>
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/style.css">
+<script src="/login.js" defer></script>
+</head>
+<body class="login">
+<main>
+  <form id="form" method="post" action="/login">
+    <img src="/icon.svg" alt="" width="64" height="64">
+    <h1>ZeroKVM</h1>
+    <label for="password">Password</label>
+    <p id="where">It’s on the ZeroKVM’s screen. Capitals and dashes don’t matter.</p>
+    <div class="field">
+      <input id="password" type="password" autocomplete="current-password" autocapitalize="none" autocorrect="off"
+        spellcheck="false" enterkeyhint="go" maxlength="64" required aria-describedby="where problem">
+      <button id="show" type="button" aria-pressed="false">Show</button>
+    </div>
+    <p id="problem" role="alert"></p>
+    <button id="go" type="submit" class="main">Log in</button>
+  </form>
+</main>
+</body>
+</html>
