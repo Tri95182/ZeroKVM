@@ -12,7 +12,7 @@ A side ignores words it doesn't know, and extra fields. Numbers are decimal. `ve
 | Message | Meaning |
 |---|---|
 | `hello` version | First message |
-| `buffers` count size | Comes with one file descriptor (`SCM_RIGHTS`): a memfd of count × size bytes, sealed against resizing. Buffer *i* starts at *i* × size. Replaces the ones before |
+| `buffers` count size | Comes with one file descriptor (`SCM_RIGHTS`): a memfd of count × size bytes, sealed against resizing (`F_SEAL_SHRINK` at least). Buffer *i* starts at *i* × size. Replaces the ones before; frames still out in those get no `done` |
 | `frame` buffer serial width height stride format bt709 full-range x y w h | A picture is in that buffer. Format is `uyvy` or `rgb565` (little-endian). x y w h is what changed since the last `frame`. The app doesn't touch the buffer until `done` |
 | `status` state title line1 line2 line3 | There is no picture now, and why, in words for the user. state is `waiting` or `error`. The next `frame` ends it |
 | `keys` state words | Whether keys reach the computer: `ready`, `asleep` or `off`, and words for the user |
@@ -23,10 +23,10 @@ A side ignores words it doesn't know, and extra fields. Numbers are decimal. `ve
 
 | Message | Meaning |
 |---|---|
-| `ready` address fingerprint | The page is up: its address to show, and the certificate's SHA-256 in short form |
+| `ready` address fingerprint | The page is up: its address to show, and the start of the certificate's SHA-256. The address is empty while there is no network. Sent again when it changes |
 | `password` text | The password to show on the screen. Sent only when a new one was made; the program keeps only a hash |
 | `failed` words | It can't run. It ends after this |
-| `viewers` count | People who are logged in and watching. The app sends frames only while this is above 0 |
+| `viewers` count | People who are logged in and watching. The app sends frames only while this is above 0. When it leaves 0 the app sends one at once (or `status`), even if nothing changed: the program keeps no picture while nobody watches |
 | `done` buffer serial | The buffer is free again |
 | `take` | A viewer asks for control. The app answers with `control` |
 | `leave` | It lets go of control |

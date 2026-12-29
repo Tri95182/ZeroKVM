@@ -1,0 +1,24 @@
+zerokvm-web is part of ZeroKVM, GPL-3.0-or-later.
+
+Code taken from other projects: none. The program was written with these at hand, both MIT; their way of
+doing things was looked at, no code was copied:
+  TapKVM, Copyright (c) 2026 The TapKVM authors, https://github.com/jahkd/TapKVM
+    (slowing down logins, IPv6 addresses by /64, fingers and keys in a browser)
+  cp0-ZeroKVM, https://github.com/zhuzhe1983/cp0-ZeroKVM
+
+The program contains these libraries. Cargo.lock has the exact versions; each one's source, on
+https://crates.io, has its full licence text.
+
+  libjpeg-turbo            IJG licence and Modified (3-clause) BSD licence
+    This software is based in part on the work of the Independent JPEG Group.
+    Copyright (C) 2009-2026 D. R. Commander and others. All Rights Reserved.
+  turbojpeg, turbojpeg-sys, memchr                              Unlicense or MIT
+  ring                                                          Apache-2.0 and ISC
+  rustls, tokio-rustls, rustls-pki-types                        Apache-2.0, ISC or MIT
+  rustls-webpki, untrusted                                      ISC
+  subtle                                                        BSD-3-Clause
+  tokio, mio, bytes, slab, hyper, hyper-util, http-body,
+  http-body-util, tokio-tungstenite                             MIT
+  argon2, blake2, rcgen, tungstenite, time, libc, futures and
+  the others in Cargo.lock                                      MIT or Apache-2.0
+  musl (in the static arm64 program)                            MIT
