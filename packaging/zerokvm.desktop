@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=ZeroKVM
+Comment=See and control a computer through the camera port and USB
+Exec=/usr/share/APPLaunch/bin/zerokvm
+Icon=share/images/zerokvm.png
+Terminal=false
+X-Gh0st-Permissions=camera

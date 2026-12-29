@@ -1,0 +1,97 @@
+#!/bin/sh
+# Point the camera port at the C790 HDMI adapter, or back at the camera.
+#   sudo zerokvm-setup on | off      then restart
+#   zerokvm-setup status
+# It changes config.txt only between its own marks, and keeps a copy of the
+# file as it was in config.txt.before-zerokvm.
+set -eu
+
+BOOT=${ZEROKVM_BOOT:-/boot/firmware}
+CONFIG=$BOOT/config.txt
+BEGIN='# zerokvm begin: HDMI adapter on the camera port'
+END='# zerokvm end'
+OFF='#zerokvm-off#'
+
+say() { printf '%s\n' "$*"; }
+die() { say "zerokvm-setup: $*" >&2; exit 1; }
+
+# Config without our block and marks: the file as it was.
+original() {
+	awk -v b="$BEGIN" -v e="$END" -v o="$OFF" '
+		$0 == b { skip = 1; next }
+		$0 == e { skip = 0; next }
+		skip { next }
+		index($0, o) == 1 { $0 = substr($0, length(o) + 1) }
+		{ print }' "$CONFIG"
+}
+
+# Write stdin over config.txt, all of it or nothing.
+replace() {
+	cat > "$CONFIG.zerokvm-new"
+	[ -s "$CONFIG.zerokvm-new" ] || { rm -f "$CONFIG.zerokvm-new"; die "nothing to write"; }
+	sync
+	mv "$CONFIG.zerokvm-new" "$CONFIG"
+	sync
+}
+
+is_on() { grep -qxF "$BEGIN" "$CONFIG"; }
+
+need_root() {
+	[ -w "$CONFIG" ] && [ -w "$BOOT" ] || die "needs root: sudo zerokvm-setup $1"
+}
+
+on() {
+	need_root on
+	[ -f "$BOOT/overlays/tc358743.dtbo" ] || die "this system has no tc358743 overlay"
+	# An unfinished block would make "original" drop the rest of the file.
+	if is_on && ! grep -qxF "$END" "$CONFIG"; then
+		die "$CONFIG has a broken zerokvm block: fix it by hand"
+	fi
+	is_on || cp "$CONFIG" "$CONFIG.before-zerokvm"
+	{
+		# A camera's overlay would claim the same port.
+		original | sed -E \
+			-e "s/^[[:space:]]*(dtoverlay=(imx|ov|arducam|tc358743)[^[:space:]]*.*)\$/$OFF\\1/" \
+			-e "s/^[[:space:]]*(camera_auto_detect=1.*)\$/$OFF\\1/"
+		say "$BEGIN"
+		say '[all]'
+		say 'camera_auto_detect=0'
+		say 'dtoverlay=tc358743'
+		say "$END"
+	} | replace
+	say "The camera port is set up for the HDMI adapter. Restart to use it."
+	say "To go back to the camera: sudo zerokvm-setup off"
+}
+
+off() {
+	need_root off
+	is_on || { say "It is already off."; return; }
+	grep -qxF "$END" "$CONFIG" || die "$CONFIG has a broken zerokvm block: fix it by hand"
+	original | replace
+	say "The camera port is back as it was. Restart to use it."
+}
+
+yes_no() { if "$@" >/dev/null 2>&1; then say yes; else say no; fi; }
+has_udc() { ls /sys/class/udc | grep -q .; }
+chip() { grep -qs '^tc358743' /sys/bus/i2c/devices/*/name; }
+bound() { ls /sys/bus/i2c/drivers/tc358743 | grep -q -- '-000f'; }
+
+status() {
+	say "Set up for HDMI in config.txt:  $(yes_no is_on)"
+	say "Driver in this kernel:          $(yes_no modinfo tc358743)"
+	say "Overlay loaded since restart:   $(yes_no chip)"
+	say "Adapter answers:                $(yes_no bound)"
+	say "USB device port:                $(yes_no has_udc)"
+	say "Kernel:                         $(uname -r)"
+	for v in /sys/class/video4linux/video*; do
+		if [ -e "$v/name" ]; then say "$(basename "$v"): $(cat "$v/name")"; fi
+	done
+}
+
+[ -f "$CONFIG" ] || die "no $CONFIG"
+case "${1:-}" in
+on) on ;;
+off) off ;;
+status) status ;;
+*) say "usage: zerokvm-setup on|off|status"; exit 2 ;;
+esac
