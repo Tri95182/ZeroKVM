@@ -1,0 +1,4 @@
+interface:
+  display_name: "Cardputer Zero"
+  short_description: "Build apps and administer Cardputer Zero Linux"
+  default_prompt: "Use $cardputer-zero to inspect my device and complete the requested development or administration task."
