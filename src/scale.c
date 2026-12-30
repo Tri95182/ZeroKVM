@@ -78,6 +78,72 @@ static void add_row(uint16_t *restrict acc, const uint8_t *restrict src, int n, 
 		acc[i] += src[i] * w;
 }
 
+static void add_row565(uint16_t *restrict r, uint16_t *restrict g, uint16_t *restrict b,
+		       const uint16_t *restrict src, int n, int w)
+{
+	for (int i = 0; i < n; i++) {
+		r[i] += (src[i] >> 11) * w;
+		g[i] += (src[i] >> 5 & 63) * w;
+		b[i] += (src[i] & 31) * w;
+	}
+}
+
+/* The same averaging as below, for a picture that already is RGB565. */
+static void scale_565(const struct frame *f, const struct view *v, uint16_t *dst, int dst_w)
+{
+	static uint16_t r[MAX_W], g[MAX_W], b[MAX_W];
+	static struct span xs[MAX_DW];
+	double stepx = v->sw / v->dw, stepy = v->sh / v->dh;
+	int x0, n, prev_first = -1, prev_last = -1;
+
+	for (int i = 0; i < v->dw; i++)
+		xs[i] = make_span(v->sx + i * stepx, v->sx + (i + 1) * stepx, f->w);
+	x0 = xs[0].first;
+	n = xs[v->dw - 1].last + 1 - x0;
+	for (int j = 0; j < v->dh; j++) {
+		struct span ys = make_span(v->sy + j * stepy, v->sy + (j + 1) * stepy, f->h);
+		uint16_t *out = dst + (v->dy + j) * dst_w + v->dx;
+		int left = 256;
+
+		if (ys.first == ys.last && ys.first == prev_first && ys.last == prev_last) {
+			memcpy(out, out - dst_w, v->dw * 2);
+			continue;
+		}
+		prev_first = ys.first;
+		prev_last = ys.last;
+		memset(r, 0, n * 2);
+		memset(g, 0, n * 2);
+		memset(b, 0, n * 2);
+		for (int y = ys.first; y <= ys.last; y++) {
+			int w = y == ys.last ? left : y == ys.first ? ys.wfirst >> 8 : ys.wmid >> 8;
+
+			if (w > left)
+				w = left;
+			left -= w;
+			add_row565(r, g, b, (const uint16_t *)(f->data + (size_t)y * f->stride) + x0, n, w);
+		}
+		for (int i = 0; i < v->dw; i++) {
+			const struct span *s = &xs[i];
+			int a = s->first - x0, z = s->last - x0;
+			/* Up to 63 * 256 * 65536, so 32 bits hold it. */
+			uint32_t R = r[a] * (uint32_t)s->wfirst, G = g[a] * (uint32_t)s->wfirst,
+				B = b[a] * (uint32_t)s->wfirst;
+
+			for (int k = a + 1; k < z; k++) {
+				R += r[k] * (uint32_t)s->wmid;
+				G += g[k] * (uint32_t)s->wmid;
+				B += b[k] * (uint32_t)s->wmid;
+			}
+			if (z > a) {
+				R += r[z] * (uint32_t)s->wlast;
+				G += g[z] * (uint32_t)s->wlast;
+				B += b[z] * (uint32_t)s->wlast;
+			}
+			out[i] = (R + (1 << 23)) >> 24 << 11 | (G + (1 << 23)) >> 24 << 5 | (B + (1 << 23)) >> 24;
+		}
+	}
+}
+
 void scale_frame(const struct frame *f, const struct view *v, uint16_t *dst, int dst_w)
 {
 	static uint16_t acc[MAX_W * 2];
@@ -89,6 +155,10 @@ void scale_frame(const struct frame *f, const struct view *v, uint16_t *dst, int
 
 	if (v->dw <= 0 || v->dw > MAX_DW || v->dh <= 0 || f->w > MAX_W)
 		return;
+	if (f->format == PIX_RGB565) {
+		scale_565(f, v, dst, dst_w);
+		return;
+	}
 	for (int i = 0; i < v->dw; i++)
 		xs[i] = make_span(v->sx + i * stepx, v->sx + (i + 1) * stepx, f->w);
 	/* Only the columns in view, from an even one. */
@@ -173,6 +243,14 @@ uint32_t frame_rgb(const struct frame *f, int x, int y)
 	const uint8_t *p = f->data + (size_t)y * f->stride + (x & ~1) * 2;
 	int r, g, b;
 
+	if (f->format == PIX_RGB565) {
+		uint16_t c = ((const uint16_t *)(f->data + (size_t)y * f->stride))[x];
+
+		r = c >> 11;
+		g = c >> 5 & 63;
+		b = c & 31;
+		return (r << 3 | r >> 2) << 16 | (g << 2 | g >> 4) << 8 | (b << 3 | b >> 2);
+	}
 	to_rgb(&m, p[1 + (x & 1) * 2], p[0], p[2], &r, &g, &b);
 	return r << 16 | g << 8 | b;
 }

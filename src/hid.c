@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "hid.h"
 
 #include <errno.h>
@@ -117,8 +118,25 @@ static uint8_t usage_for(const struct hid *h, int code, bool *shift)
 	return code >= 0 && code < 128 ? usage_of[code] : 0;
 }
 
+enum hid_state hid_state(const struct hid *h)
+{
+	if (!h->bt)
+		return h->state;
+	switch (h->bt->state) {
+	case BT_READY: case BT_CONNECTED: return HID_READY;
+	case BT_OFF: return HID_OFF;
+	case BT_STARTING: return HID_STARTING;
+	case BT_IDLE: case BT_WAITING: case BT_PAIRING: return HID_NO_CABLE;
+	default: return HID_FAILED;
+	}
+}
+
 static void put(struct hid *h, const uint8_t *msg, int n)
 {
+	if (h->bt) {
+		bt_report(h->bt, msg, n);
+		return;
+	}
 	if (h->fd >= 0 && h->state >= HID_ASLEEP)
 		(void)!send(h->fd, msg, n, MSG_NOSIGNAL | MSG_DONTWAIT);
 }
@@ -153,6 +171,15 @@ static void send_mouse(struct hid *h, double x, double y, int wheel)
 	m[4] = py & 255;
 	m[5] = py >> 8;
 	m[6] = wheel;
+	h->moving = false;
+	put(h, m, sizeof m);
+}
+
+void hid_move(struct hid *h, int dx, int dy, int wheel)
+{
+	const uint8_t m[1 + MOVE_REPORT] = { 'R', h->buttons, dx, dy, wheel };
+
+	h->moving = true;
 	put(h, m, sizeof m);
 }
 
@@ -224,6 +251,37 @@ void hid_key(struct hid *h, int code, bool down)
 		}
 }
 
+void hid_usage(struct hid *h, int usage, bool down)
+{
+	int code = 0x10000 + usage;	/* apart from the codes of the device's own keys */
+
+	if (usage >= 224 && usage <= 231) {
+		uint8_t bit = 1 << (usage - 224);
+
+		h->mods = down ? h->mods | bit : h->mods & ~bit;
+		send_keys(h);
+		return;
+	}
+	if (usage < 4 || usage > 0x65)		/* all the keyboard's description allows */
+		return;
+	for (int i = 0; i < 6; i++)
+		if (h->held[i].usage && h->held[i].code == code) {
+			if (!down) {
+				h->held[i].usage = 0;
+				send_keys(h);
+			}
+			return;
+		}
+	for (int i = 0; down && i < 6; i++)
+		if (!h->held[i].usage) {
+			h->held[i].code = code;
+			h->held[i].usage = usage;
+			h->held[i].shift = false;
+			send_keys(h);
+			return;
+		}
+}
+
 void hid_ctrl_alt_del(struct hid *h)
 {
 	const uint8_t down[1 + KEYBOARD_REPORT] = { 'K', CTRL | ALT, 0, 76 };
@@ -240,7 +298,9 @@ void hid_release(struct hid *h)
 	h->fn = h->alt_as_super = false;
 	memset(h->held, 0, sizeof h->held);
 	send_keys(h);
-	if (pressed)
+	if (pressed && h->moving)
+		hid_move(h, 0, 0, 0);
+	else if (pressed)
 		send_mouse(h, -1, -1, 0);
 }
 
@@ -248,18 +308,47 @@ void hid_release(struct hid *h)
 
 void hid_init(struct hid *h)
 {
-	*h = (struct hid){ .fd = -1 };
+	*h = (struct hid){ .fd = -1, .ep0 = -1, .bulk = -1 };
 	load_sym(h);
 }
 
-void hid_start(struct hid *h)
+void hid_reap(struct hid *h)
+{
+	if (h->child > 0 && waitpid(h->child, NULL, WNOHANG) != 0)
+		h->child = 0;
+}
+
+static void drop_files(struct hid *h)
+{
+	if (h->ep0 >= 0)
+		close(h->ep0);
+	if (h->bulk >= 0)
+		close(h->bulk);
+	h->ep0 = h->bulk = -1;
+}
+
+/* Give the last helper time to take its device down: there is one USB port. */
+static void wait_for_child(struct hid *h)
+{
+	for (int i = 0; h->child > 0 && i < 150; i++) {
+		hid_reap(h);
+		if (h->child)
+			usleep(10000);
+	}
+	h->child = 0;
+}
+
+void hid_start(struct hid *h, bool monitor)
 {
 	char self[256];
 	int s[2];
 	ssize_t n;
 
-	if (h->fd >= 0)
+	if (h->fd >= 0 && h->monitor == monitor)
 		return;
+	hid_stop(h);
+	wait_for_child(h);
+	h->monitor = monitor;
 	h->error[0] = 0;
 	h->state = HID_FAILED;
 	n = readlink("/proc/self/exe", self, sizeof self - 1);
@@ -277,9 +366,10 @@ void hid_start(struct hid *h)
 		dup2(s[1], 0);
 		dup2(2, 1);
 		if (geteuid() == 0)
-			execl(self, self, "--usb-helper", (char *)NULL);
+			execl(self, self, "--usb-helper", monitor ? "monitor" : NULL, (char *)NULL);
 		else
-			execlp("sudo", "sudo", "-n", "--", self, "--usb-helper", (char *)NULL);
+			execlp("sudo", "sudo", "-n", "--", self, "--usb-helper",
+			       monitor ? "monitor" : NULL, (char *)NULL);
 		_exit(127);
 	}
 	close(s[1]);
@@ -300,12 +390,13 @@ void hid_stop(struct hid *h)
 	close(h->fd);
 	h->fd = -1;
 	h->state = HID_OFF;
+	drop_files(h);
 	/* It takes the gadget down and exits by itself. */
-	waitpid(h->child, NULL, WNOHANG);
+	hid_reap(h);
 }
 
 /* The USB hub is there only while the side switch is on Host. */
-static bool switch_on_host(void)
+bool hid_switch_on_host(void)
 {
 	return access("/sys/bus/usb/devices/1-1", F_OK) == 0 && !getenv("ZEROKVM_IGNORE_HUB");
 }
@@ -314,11 +405,34 @@ bool hid_tick(struct hid *h)
 {
 	enum hid_state was = h->state;
 
-	if (h->state == HID_NO_CABLE && switch_on_host())
+	if (h->state == HID_NO_CABLE && hid_switch_on_host())
 		h->state = HID_HOST_SWITCH;
-	else if (h->state == HID_HOST_SWITCH && !switch_on_host())
+	else if (h->state == HID_HOST_SWITCH && !hid_switch_on_host())
 		h->state = HID_NO_CABLE;
 	return h->state != was;
+}
+
+/* A message, and the monitor's two files if they came with it. */
+static ssize_t receive(struct hid *h, char *m, size_t size)
+{
+	union { char buf[CMSG_SPACE(2 * sizeof(int))]; struct cmsghdr align; } u;
+	struct iovec v = { .iov_base = m, .iov_len = size };
+	struct msghdr msg = {
+		.msg_iov = &v, .msg_iovlen = 1, .msg_control = u.buf, .msg_controllen = sizeof u.buf,
+	};
+	ssize_t n = recvmsg(h->fd, &msg, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+	struct cmsghdr *c = n > 0 ? CMSG_FIRSTHDR(&msg) : NULL;
+
+	if (c && c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_RIGHTS &&
+	    c->cmsg_len == CMSG_LEN(2 * sizeof(int))) {
+		int f[2];
+
+		memcpy(f, CMSG_DATA(c), sizeof f);
+		drop_files(h);
+		h->ep0 = f[0];
+		h->bulk = f[1];
+	}
+	return n;
 }
 
 bool hid_ready(struct hid *h)
@@ -328,13 +442,14 @@ bool hid_ready(struct hid *h)
 	ssize_t n;
 
 	while (h->fd >= 0) {
-		n = recv(h->fd, m, sizeof m - 1, MSG_DONTWAIT);
+		n = receive(h, m, sizeof m - 1);
 		if (n < 0 && (errno == EAGAIN || errno == EINTR))
 			break;
 		if (n <= 0) {
 			close(h->fd);
 			h->fd = -1;
-			waitpid(h->child, NULL, WNOHANG);
+			drop_files(h);
+			hid_reap(h);
 			h->state = HID_FAILED;
 			if (!h->error[0])
 				snprintf(h->error, sizeof h->error, "%s", was == HID_STARTING ?
@@ -349,7 +464,7 @@ bool hid_ready(struct hid *h)
 		else if (!strcmp(m, "state suspended"))
 			h->state = HID_ASLEEP;
 		else if (!strncmp(m, "state ", 6))
-			h->state = switch_on_host() ? HID_HOST_SWITCH : HID_NO_CABLE;
+			h->state = hid_switch_on_host() ? HID_HOST_SWITCH : HID_NO_CABLE;
 	}
-	return h->state != was;
+	return h->state != was || h->ep0 >= 0;
 }

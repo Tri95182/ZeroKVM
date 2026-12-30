@@ -2,6 +2,7 @@
 #pragma once
 #include <stdbool.h>
 #include <stdint.h>
+#include "frame.h"
 
 enum cap_state {
 	CAP_NO_DEVICE,		/* no HDMI input node; see cap->hint */
@@ -18,14 +19,6 @@ enum cap_hint {
 	HINT_CAMERA_MODE,	/* the port is set up for a camera */
 	HINT_CHIP_SILENT,	/* set up for HDMI, but the chip didn't answer */
 	HINT_MEDIA_CONTROLLER,	/* driver runs in media-controller mode */
-};
-
-/* A UYVY picture. Valid until the next cap_ready(), cap_tick() or cap_stop(). */
-struct frame {
-	const uint8_t *data;
-	int w, h, stride;
-	bool bt709, full_range;
-	bool slow_reads;	/* uncached memory: read as few rows as possible */
 };
 
 #define CAP_BUFS 4
@@ -61,7 +54,7 @@ bool cap_tick(struct capture *c);
 bool cap_ready(struct capture *c, short revents);
 /* What to poll the node for, 0 for nothing. */
 short cap_events(const struct capture *c);
-/* The newest frame, or NULL. */
+/* The newest frame, or NULL. Valid until the next cap_ready(), cap_tick() or cap_stop(). */
 const struct frame *cap_frame(struct capture *c);
 void cap_frame_done(struct capture *c);
 /* Ask the source for another mode: the source sees the display unplugged and back. */

@@ -1,7 +1,7 @@
-/* Scale part of a UYVY picture onto an RGB565 screen. */
+/* Scale part of a picture onto an RGB565 screen. */
 #pragma once
 #include <stdint.h>
-#include "capture.h"
+#include "frame.h"
 
 struct view {
 	double sx, sy, sw, sh;	/* source rectangle, in source pixels */

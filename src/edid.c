@@ -101,3 +101,13 @@ void edid_build(int preset, uint8_t out[EDID_SIZE])
 	x[2] = p - x;
 	checksum(x);
 }
+
+void edid_build_usb(int preset, uint8_t out[EDID_USB_SIZE])
+{
+	uint8_t both[EDID_SIZE];
+
+	edid_build(preset, both);
+	both[126] = 0;
+	checksum(both);
+	memcpy(out, both, EDID_USB_SIZE);
+}

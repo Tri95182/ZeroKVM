@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""Stands in for the ZeroKVM app: starts zerokvm-web and speaks docs/web-link.md with it.
+
+    web/tools/fake-app [--port N] [--format uyvy|rgb565|both] [--still] [--sloppy]
+                       [--home DIR] [--web COMMAND ...]
+
+Shows a made-up desktop with a moving square. What the program says is printed, one message a line, with
+"<- " in front. Lines on standard input: "quit", "still", "moving", "frame" (send one more), "format uyvy"
+or "format rgb565", "refuse" / "accept" (answers to take), or any message for the program, with tabs, such
+as "status<TAB>waiting<TAB>No picture".
+"""
+import argparse, fcntl, mmap, os, select, socket, sys, time
+
+W, H, COUNT = 1280, 720, 3
+SIZE = W * H * 2
+BOX = 64
+# What tests look for: name, x, y, w, h, colour.
+PATCHES = [
+    ("red", 0, 0, 96, 64, (255, 0, 0)), ("green", 1184, 0, 96, 64, (0, 255, 0)),
+    ("blue", 0, 656, 96, 64, (0, 0, 255)), ("yellow", 1184, 656, 96, 64, (255, 255, 0)),
+]
+
+
+def desktop():
+    """A list of rectangles that look like a desktop from far enough away."""
+    out = [(0, 0, W, H, (24, 60, 92)), (0, 664, W, 56, (20, 24, 32))]
+    out += [(560 + i * 48, 676, 32, 32, c) for i, c in enumerate([(240, 90, 70), (90, 180, 250), (250, 200, 80), (120, 210, 140)])]
+    for x, y, w, h, title in [(150, 90, 620, 430, (70, 80, 100)), (560, 220, 580, 380, (46, 110, 190))]:
+        out += [(x + 8, y + 8, w, h, (12, 34, 54)), (x, y, w, h, (244, 246, 248)), (x, y, w, 34, title)]
+        out += [(x + w - 30 - i * 26, y + 10, 14, 14, (230, 234, 238)) for i in range(3)]
+        out += [(x + 14, y + 13, 120, 8, (230, 234, 238))]
+        for i, line in enumerate(range(y + 58, y + h - 24, 18)):
+            at = x + 24
+            for j in range(3 + (i * 7) % 6):
+                word = 24 + (i * 31 + j * 47) % 58
+                if at + word > x + w - 24:
+                    break
+                out.append((at, line, word, 7, (70, 78, 88) if i % 6 else (30, 110, 190)))
+                at += word + 9
+    return out + [(x, y, w, h, c) for _, x, y, w, h, c in PATCHES]
+
+
+def pixel_pair(form, rgb):
+    r, g, b = rgb
+    if form == "rgb565":
+        v = (r >> 3) << 11 | (g >> 2) << 5 | b >> 3
+        return bytes([v & 255, v >> 8]) * 2
+    # BT.709, studio range: what a computer sends over HDMI at 720p.
+    y = 0.2126 * r + 0.7152 * g + 0.0722 * b
+    clamp = lambda v: max(0, min(255, round(v)))
+    u, v = clamp(128 + (b - y) / 1.8556 * 224 / 255), clamp(128 + (r - y) / 1.5748 * 224 / 255)
+    y = clamp(16 + y * 219 / 255)
+    return bytes([u, y, v, y])
+
+
+def paint(pic, form, x, y, w, h, rgb):
+    x, w = x & ~1, w & ~1
+    row = pixel_pair(form, rgb) * (w // 2)
+    for line in range(y, y + h):
+        at = (line * W + x) * 2
+        pic[at:at + w * 2] = row
+
+
+class App:
+    def __init__(self, args):
+        self.args = args
+        self.form = "uyvy" if args.format == "both" else args.format
+        self.still = args.still
+        self.refuse = False
+        self.viewers = 0
+        self.serial = 0
+        self.step = 0
+        self.free = set(range(COUNT))
+        self.base = {}
+        self.in_buffer = {}  # buffer: (format, box place or None)
+        self.last = None  # (format, box place) of the last frame
+        self.next_at = 0
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        env = dict(os.environ)
+        if args.home:
+            env["HOME"] = args.home
+        command = (args.web or [os.path.join(os.path.dirname(__file__), "../target/release/zerokvm-web")]) + ["--port", str(args.port)]
+        self.pid = os.fork()
+        if self.pid == 0:
+            os.dup2(theirs.fileno(), 3, inheritable=True)
+            os.closerange(4, 256)
+            os.execvpe(command[0], command, env)
+        theirs.close()
+        self.sock = ours
+        self.note("pid\t%d" % self.pid)
+        self.say("hello\t1")
+        fd = os.memfd_create("frames", os.MFD_ALLOW_SEALING | os.MFD_CLOEXEC)
+        os.ftruncate(fd, SIZE * COUNT)
+        fcntl.fcntl(fd, 1033, 0x0002 | 0x0004)  # F_ADD_SEALS, SHRINK and GROW
+        self.memory = mmap.mmap(fd, SIZE * COUNT)
+        socket.send_fds(ours, [b"buffers\t%d\t%d" % (COUNT, SIZE)], [fd])
+        self.say("keys\tready\tKeys reach the computer.")
+        self.say("control\tnone")
+
+    def note(self, text):
+        print(text, flush=True)
+
+    def say(self, text):
+        try:
+            self.sock.send(text.encode())
+        except OSError as e:
+            self.note("send failed: %s" % e)
+
+    def box(self, step):
+        # Always on even pixels, over the window.
+        return (200 + (step * 6) % 800, 300 + (step * 2) % 200 // 2 * 2)
+
+    def frame(self):
+        """Paint the next picture into a free buffer and hand it over, with what changed."""
+        if not self.free:
+            return False
+        i = min(self.free)
+        self.free.remove(i)
+        form = self.form
+        if form not in self.base:
+            pic = bytearray(SIZE)
+            for r in desktop():
+                paint(pic, form, *r)
+            self.base[form] = bytes(pic)
+        base, start = self.base[form], i * SIZE
+        had = self.in_buffer.get(i)
+        if not had or had[0] != form:
+            self.memory[start:start + SIZE] = base
+        else:
+            x, y = had[1]
+            for line in range(y, y + BOX):
+                at = (line * W + x) * 2
+                self.memory[start + at:start + at + BOX * 2] = base[at:at + BOX * 2]
+        x, y = self.box(self.step)
+        row = pixel_pair(form, (255, 120, 0)) * (BOX // 2)
+        for line in range(y, y + BOX):
+            at = start + (line * W + x) * 2
+            self.memory[at:at + BOX * 2] = row
+        self.in_buffer[i] = (form, (x, y))
+        if self.last and self.last[0] == form and not self.args.sloppy:
+            ox, oy = self.last[1]
+            x0, y0 = min(x, ox), min(y, oy)
+            changed = (x0, y0, max(x, ox) + BOX - x0, max(y, oy) + BOX - y0) if (x, y) != (ox, oy) else (0, 0, 0, 0)
+        else:
+            changed = (0, 0, W, H)
+        self.last = (form, (x, y))
+        self.serial += 1
+        self.say("frame\t%d\t%d\t%d\t%d\t%d\t%s\t1\t0\t%d\t%d\t%d\t%d" % (i, self.serial, W, H, W * 2, form, *changed))
+        return True
+
+    def heard(self, text):
+        f = text.split("\t")
+        if f[0] == "done":
+            self.free.add(int(f[1]))
+            return
+        self.note("<- " + text)
+        if f[0] == "viewers":
+            before, self.viewers = self.viewers, int(f[1])
+            if self.viewers and not before:
+                self.last = None  # as the contract says: whole pictures again
+                self.next_at = 0
+        elif f[0] == "take":
+            self.say("control\t" + ("device" if self.refuse else "web"))
+        elif f[0] == "leave":
+            self.say("control\tnone")
+
+    def order(self, text):
+        f = text.split()
+        if text == "quit":
+            self.sock.close()
+            _, status = os.waitpid(self.pid, 0)
+            self.note("exit %d" % os.waitstatus_to_exitcode(status))
+            sys.exit()
+        elif text in ("still", "moving"):
+            self.still = text == "still"
+        elif text in ("refuse", "accept"):
+            self.refuse = text == "refuse"
+        elif text == "frame":
+            self.step += 1
+            self.frame()
+        elif f and f[0] == "format":
+            self.form = f[1]
+            self.frame()
+        elif text:
+            self.say(text)
+
+    def run(self):
+        stdin, buf = sys.stdin.fileno(), b""
+        inputs = [self.sock, stdin]
+        while True:
+            busy = self.viewers and (not self.still or self.last is None)
+            wait = max(0, self.next_at - time.monotonic()) if busy and self.free else None
+            ready, _, _ = select.select(inputs, [], [], wait)
+            if self.sock in ready:
+                try:
+                    data = self.sock.recv(4096)
+                except ConnectionResetError:
+                    data = b""
+                if not data:
+                    _, status = os.waitpid(self.pid, 0)
+                    self.note("ended by itself, exit %d" % os.waitstatus_to_exitcode(status))
+                    return
+                self.heard(data.decode())
+            if stdin in ready:
+                data = os.read(stdin, 4096)
+                if not data:
+                    inputs.remove(stdin)
+                buf += data
+                while b"\n" in buf:
+                    one, buf = buf.split(b"\n", 1)
+                    self.order(one.decode())
+            if busy and self.free and time.monotonic() >= self.next_at:
+                self.next_at = time.monotonic() + 1 / 30
+                if not self.still:
+                    self.step += 1
+                    if self.args.format == "both" and self.step % 150 == 0:
+                        self.form = "rgb565" if self.form == "uyvy" else "uyvy"
+                self.frame()
+
+
+if __name__ == "__main__":
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--port", type=int, default=8443)
+    p.add_argument("--format", choices=["uyvy", "rgb565", "both"], default="uyvy")
+    p.add_argument("--still", action="store_true", help="nothing moves")
+    p.add_argument("--sloppy", action="store_true", help='say "everything changed" each time')
+    p.add_argument("--home", help="where the program keeps its files, instead of $HOME")
+    p.add_argument("--web", nargs="+", help="the program to run")
+    try:
+        App(p.parse_args()).run()
+    except KeyboardInterrupt:
+        pass

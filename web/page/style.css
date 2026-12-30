@@ -1,0 +1,146 @@
+:root {
+  --ground: #0b0e11;
+  --panel: #171c21;
+  --key: #252c33;
+  --line: #333c45;
+  --text: #e8edf0;
+  --soft: #a7b2bb;
+  --accent: #6fd3a8;
+  --on-accent: #06231a;
+  --bad: #ffab91;
+  color-scheme: dark;
+}
+* { box-sizing: border-box; margin: 0; -webkit-tap-highlight-color: transparent; }
+[hidden] { display: none !important; }
+html, body { background: var(--ground); color: var(--text); font: 16px/1.4 system-ui, sans-serif; }
+button {
+  font: inherit; color: inherit; background: var(--key); border: 0; border-radius: 10px;
+  min-width: 44px; min-height: 44px; touch-action: manipulation; user-select: none; -webkit-user-select: none;
+}
+button:active { background: var(--line); }
+button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button:disabled { opacity: .5; }
+button.main { background: var(--accent); color: var(--on-accent); font-weight: 600; padding: 12px 24px; }
+button.main:active { background: #5bbd93; }
+
+/* Login */
+.login { min-height: 100vh; min-height: 100dvh; display: grid; padding: max(24px, env(safe-area-inset-top)) 24px 24px; }
+.login main { width: 100%; max-width: 360px; margin: 12vh auto auto; }
+.login form { display: grid; gap: 8px; }
+.login h1 { font-size: 26px; margin: 8px 0 24px; }
+.login label { font-weight: 600; }
+.login #where { color: var(--soft); font-size: 15px; }
+.login .field { display: flex; gap: 8px; margin-top: 8px; }
+.login input {
+  flex: 1; min-width: 0; height: 52px; padding: 0 14px; font: 20px ui-monospace, monospace; letter-spacing: .04em;
+  color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+}
+.login .field button { padding: 0 14px; }
+.login #problem { color: var(--bad); min-height: 1.4em; }
+.login .main { height: 52px; margin-top: 4px; }
+
+/* The picture and what is around it. The script keeps #app to the part of the screen that shows. */
+.kvm { position: fixed; inset: 0; overflow: hidden; overscroll-behavior: none; touch-action: none; }
+#app {
+  position: absolute; left: 0; right: 0; top: 0; height: 100%; display: grid;
+  grid-template: "stage" minmax(0, 1fr) "keys" auto "bar" auto / minmax(0, 1fr);
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+#app.typing { padding-bottom: 0; }
+#stage {
+  grid-area: stage; position: relative; overflow: hidden; touch-action: none; background: #000;
+  user-select: none; -webkit-user-select: none; -webkit-touch-callout: none;
+}
+#stage.mine { cursor: crosshair; }
+#screen { position: absolute; left: 0; top: 0; transform-origin: 0 0; background: #000; }
+#typing {
+  position: absolute; left: 0; bottom: 0; width: 1px; height: 20px; padding: 0; border: 0; resize: none; opacity: 0;
+  font-size: 16px; pointer-events: none;
+}
+#ring {
+  position: absolute; left: -24px; top: -24px; width: 48px; height: 48px; border-radius: 50%; opacity: 0;
+  border: 2px solid var(--accent); box-shadow: 0 0 0 1px #0008; pointer-events: none;
+}
+
+.pill {
+  position: absolute; left: 50%; transform: translateX(-50%); max-width: calc(100% - 24px); width: max-content;
+  padding: 10px 16px; border-radius: 22px; background: #171c21f2; box-shadow: 0 0 0 1px var(--line); text-align: center;
+  font-size: 15px;
+}
+#keys-off { top: 12px; color: #ffd48a; pointer-events: none; }
+#fit { bottom: 12px; }
+#toast { bottom: 68px; opacity: 0; transition: opacity .2s; pointer-events: none; }
+#toast.on { opacity: 1; }
+#notice {
+  position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 8px; padding: 24px; text-align: center; background: #0b0e11e6; pointer-events: none;
+}
+#notice h1 { font-size: 21px; }
+#notice p { color: var(--soft); white-space: pre-line; max-width: 34em; }
+#busy {
+  width: 28px; height: 28px; margin-bottom: 8px; border-radius: 50%; border: 3px solid var(--line);
+  border-top-color: var(--accent); animation: turn 1s linear infinite;
+}
+#notice.error #busy { display: none; }
+@keyframes turn { to { transform: rotate(1turn); } }
+@media (prefers-reduced-motion: reduce) { #busy { animation: none; } #toast { transition: none; } }
+#watching {
+  position: absolute; left: 0; right: 0; bottom: 16px; padding: 0 16px; display: flex; flex-direction: column;
+  gap: 10px; align-items: center; text-align: center; pointer-events: none;
+}
+#watching p { padding: 6px 12px; border-radius: 16px; background: #171c21f2; }
+#watching button { pointer-events: auto; }
+
+#bar { grid-area: bar; display: flex; gap: 4px; padding: 4px; background: var(--panel); }
+#bar button {
+  flex: 1; height: 54px; padding: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 2px; font-size: 13px; background: none;
+}
+#bar svg { width: 24px; height: 24px; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+#bar button[aria-pressed="true"], #keys button[aria-pressed="true"] { background: var(--accent); color: var(--on-accent); }
+
+#keys {
+  grid-area: keys; display: grid; grid-template-columns: repeat(7, minmax(44px, 1fr)); gap: 4px; padding: 6px 4px 2px;
+  background: var(--panel);
+}
+#keys button { height: 44px; padding: 0 2px; font-size: 15px; border-radius: 8px; white-space: nowrap; }
+#keys button.small { font-size: 11px; line-height: 1.15; white-space: normal; }
+#keys button[aria-pressed="mixed"] { box-shadow: inset 0 0 0 2px var(--accent); color: var(--accent); }
+#keys .on-2, #keys.second .on-1 { display: none; }
+#keys.second .on-2 { display: block; }
+
+dialog {
+  margin: auto auto calc(8px + env(safe-area-inset-bottom)); width: min(400px, calc(100vw - 16px)); padding: 8px;
+  max-height: calc(100% - 16px); overflow: auto; border: 1px solid var(--line); border-radius: 16px;
+  background: var(--panel); color: var(--text); overscroll-behavior: contain; touch-action: pan-y;
+}
+dialog::backdrop { background: #0009; }
+#more[open] { display: grid; gap: 6px; }
+#more button { height: 48px; padding: 0 16px; text-align: left; }
+#more button.quiet { background: none; text-align: center; color: var(--soft); }
+#help { padding: 20px; }
+#help h2 { font-size: 20px; margin-bottom: 12px; }
+#help dl { display: grid; grid-template-columns: auto 1fr; gap: 10px 16px; margin-bottom: 20px; font-size: 15px; }
+#help dt { font-weight: 600; }
+#help dd { color: var(--soft); }
+#help .main { width: 100%; }
+
+/* On its side: the picture is as high as the screen, so the buttons go beside it. */
+@media (orientation: landscape) {
+  #app { grid-template: "stage bar" minmax(0, 1fr) "keys bar" auto / minmax(0, 1fr) auto; }
+  #bar { flex-direction: column; width: 72px; overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y; }
+  #bar button { flex: 0 1 60px; min-height: 48px; width: 100%; }
+  #keys { grid-template-columns: repeat(14, minmax(44px, 1fr)); }
+  #more .quiet { grid-column: span 2; }
+  #more[open] { grid-template-columns: 1fr 1fr; width: min(520px, calc(100vw - 16px)); }
+  #help { width: min(560px, calc(100vw - 16px)); }
+}
+@media (orientation: landscape) and (max-width: 760px) {
+  #keys { grid-template-columns: repeat(7, minmax(44px, 1fr)); }
+}
+/* A laptop: no fingers. */
+@media not all and (any-pointer: coarse) {
+  .touch-only { display: none !important; }
+  #bar { justify-content: center; }
+  dialog { margin: auto; }
+}
