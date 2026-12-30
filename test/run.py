@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Run ZeroKVM in emulators and check what it does. First: test/rig.sh
-   test/run.py [picture signal modes link usb monitor phone noroot]
-   phone needs "web/build.sh pc" before test/rig.sh, and Node with Playwright.
+   test/run.py [picture signal modes link usb monitor phone bluetooth noroot]
+   phone needs "web/build.sh pc" before test/rig.sh, and Node with Playwright. bluetooth needs
+   "bt/build.sh pc" before test/rig.sh.
 Screenshots go to $RIG/shots."""
 import os, re, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -13,7 +14,7 @@ C = "devtool ctrl /dev/video0 "
 SIGNAL = C + "'DV Timings Signal Mode' "          # 0 current, 1 none, 2 no lock, 3 out of range, 4 selected
 # evdev codes
 ESC, K4, K5, K6, K7, K8, ENTER = 1, 5, 6, 7, 8, 9, 28
-F, X, Z, C_, H, S, A, SPACE, FN, N = 33, 45, 44, 46, 35, 31, 30, 57, 389, 49
+F, X, Z, C_, H, S, A, SPACE, FN, N, B = 33, 45, 44, 46, 35, 31, 30, 57, 389, 49, 48
 
 def ok(what, cond, detail=""):
     assert cond, f"{what}: {detail}"
@@ -40,7 +41,7 @@ def picture(e):
     ok("frozen stays still", a[20 * 320:150 * 320] == b[20 * 320:150 * 320])
     e.key(SPACE, S); ok("picture saved", "hdmi-" in e.run("sleep 1; ls /home/Pictures"))
     e.key(K8); e.shot(f"{SHOTS}/menu.png")
-    e.key(X, X, C_, ESC); ok("mode kept", "mode=1" in e.run("sleep 2; cat /home/.config/zerokvm/settings"))
+    e.key(X, X, X, C_, ESC); ok("mode kept", "mode=1" in e.run("sleep 2; cat /home/.config/zerokvm/settings"))
     ok("EDID changed", "c791" in e.run("devtool edid /dev/video0"))
     e.key(H); time.sleep(2.6); e.shot(f"{SHOTS}/keys.png"); e.key(H)
     log = e.run("cat /tmp/log"); ok("cached buffers", "cached buffers" in log and "uncached" not in log, log)
@@ -103,7 +104,7 @@ def usb(e):
     ok("drag", t[0] == ("key", "272", "1") and ("abs", "1") in [a[:2] for a in t] and t[-1] == ("key", "272", "0"), t)
     e.key(14, 19); t = typed(e); ok("right button, wheel", ("key", "273", "1") in t and ("rel", "8", "1") in t, t)
     e.key(K7, K7, K7, K7); e.shot(f"{SHOTS}/mouse-zoomed.png")
-    e.key(K8, X, X, X, C_); e.shot(f"{SHOTS}/menu-mouse.png"); e.key(ESC); typed(e)      # the normal mouse
+    e.key(K8, X, X, X, X, C_); e.shot(f"{SHOTS}/menu-mouse.png"); e.key(ESC); typed(e)      # the normal mouse
     e.key(f"+{Z}"); time.sleep(.5); e.key(f"-{Z}", ENTER, 19); t = typed(e); xs = [int(v) for k, c, v in t if (k, c) == ("rel", "0")]
     ok("normal mouse", xs and max(xs) < 0 and sum(xs) < -20 and not [a for a in t if a[0] == "abs"] and ("key", "272", "1") in t and ("rel", "8", "1") in t, t)
     e.key(K8, X, ENTER); time.sleep(.3); t = typed(e); e.shot(f"{SHOTS}/cad.png"); ok("Ctrl+Alt+Del", set(downs(t)) == {29, 56, 111}, t)
@@ -143,9 +144,9 @@ def monitor(e):
     e.key(H); ok("types", downs(typed(e)) == [35]); e.key(f"+{FN}", SPACE, SPACE, f"-{FN}")
     e.run("echo 4 > /sys/class/graphics/fb1/blank; sleep 1.5"); off = e.shot(f"{SHOTS}/monitor-off.png"); ok("screen off", rgb(off, 10, 21) == (8, 16, 16), rgb(off, 10, 21))
     e.run("echo 0 > /sys/class/graphics/fb1/blank; sleep 1.5"); fb1(e, GREEN); ok("and on", near(rgb(e.shot(f"{SHOTS}/monitor-on.png"), 40, 90), GREEN))
-    e.key(K8, X, X, C_, ESC); e.run("sleep 5"); w, h = map(int, e.run("cat /sys/class/graphics/fb1/virtual_size").split(",")); ok("another mode", (w, h) != (1280, 720), (w, h))
+    e.key(K8, X, X, X, C_, ESC); e.run("sleep 5"); w, h = map(int, e.run("cat /sys/class/graphics/fb1/virtual_size").split(",")); ok("another mode", (w, h) != (1280, 720), (w, h))
     fb1(e, BLUE); ok("shows it", near(rgb(e.shot(f"{SHOTS}/monitor-mode.png"), 100, 90), BLUE))
-    e.key(K8, F, F, C_, ESC); time.sleep(3); px = e.shot(f"{SHOTS}/back-to-hdmi.png"); ok("back to HDMI", len(set(px)) > 6)
+    e.key(K8, F, F, F, C_, ESC); time.sleep(3); px = e.shot(f"{SHOTS}/back-to-hdmi.png"); ok("back to HDMI", len(set(px)) > 6)
     ok("no USB device left", not e.run("ls /sys/kernel/config/usb_gadget"), e.run("find /sys/kernel/config/usb_gadget"))
     e.key(K8, C_, ESC); e.run("sleep 4"); ok("and to USB again", "fb1" in e.run("ls /dev")); e.run("kill -9 $(pidof zerokvm | tr ' ' '\\n' | sort -n | head -1); sleep 3")
     ok("killed: all gone", not e.run("ls /sys/kernel/config/usb_gadget; ls /dev | grep fb1; mount | grep functionfs"), e.run("dmesg | tail -5; ps | grep zero"))
@@ -189,13 +190,64 @@ def phone(e):
         e.key(N, K6); time.sleep(1.5); ok("turned off", e.run("pidof zerokvm-web") == "", e.run("ps | grep zero"))
     finally: p.close()
 
+HOSTS = "cat /home/.config/zerokvm/bluetooth 2>/dev/null"
+
+class Computer:
+    """A computer with Bluetooth: a second simulated radio, worked with BlueZ's own tool."""
+    def __init__(self, e):
+        self.e = e
+        e.run("dbus-daemon --system --fork </dev/null; (btvirt -L -l2 </dev/null >/tmp/btvirt 2>&1 &); sleep 2; (bluetoothd -n </dev/null >/tmp/bluez 2>&1 &); sleep 2")
+        ok("two radios", "hci1" in e.run("ls /sys/class/bluetooth"), e.run("cat /tmp/btvirt"))
+        e.run("mkfifo /tmp/ctl; (sleep 1000 > /tmp/ctl &); (bluetoothctl < /tmp/ctl >> /tmp/ctl.out 2>&1 &); sleep 1")
+        found = sorted(set(re.findall(r"Controller (\S+:\S+)", self("list")))); ok("BlueZ sees both", len(found) == 2, found)
+        self.device, own = found; self("select " + own)
+    def __call__(self, cmd, wait=1):
+        t = self.e.run(f"> /tmp/ctl.out; echo '{cmd}' > /tmp/ctl; sleep {wait}; cat /tmp/ctl.out")
+        return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x02\r]", "", t)
+    def pair(self, yes=True):
+        self("scan le", 2); self.e.key(K5); time.sleep(.5); self.e.key(K5); time.sleep(1)   # btvirt sends an advert once, when it starts
+        self("scan off"); self("pair " + self.device, 3); self.e.shot(f"{SHOTS}/bt-code.png")
+        ok("nobody in before Yes", not self.e.run(HOSTS)); self("yes", .5)      # BlueZ may have said yes for the computer: both radios are its own
+        self.e.key(K6 if yes else K4)
+
+def bluetooth(e):
+    """Pair with a code, then keys and both mice over Bluetooth, as the computer sees them."""
+    e.run("echo 0 > /proc/sys/kernel/ctrl-alt-del"); pc = Computer(e); pc("power on", 2)
+    e.app(); e.key(B); e.shot(f"{SHOTS}/bt-off.png"); e.key(K6); time.sleep(3)
+    ok("not found before pairing is asked for", "peripheral" in pc("show " + pc.device) and "ActiveInstances: 0x00" in pc("show " + pc.device))
+    e.key(K5); time.sleep(1); e.shot(f"{SHOTS}/bt-waiting.png")
+    pc.pair(yes=False); time.sleep(1); t = pc("info " + pc.device); ok("No refuses", "Paired: yes" not in t, t)
+    ok("nobody kept", not e.run(HOSTS))
+    pc("remove " + pc.device); time.sleep(.5); e.shot(f"{SHOTS}/bt-again.png")
+    pc.pair(); time.sleep(3); e.shot(f"{SHOTS}/bt-ready.png"); t = pc("info " + pc.device); ok("paired", "Paired: yes" in t and "Connected: yes" in t, t)
+    pc("trust " + pc.device); ok("kept", ":" in e.run(HOSTS))
+    ok("no USB gadget", e.run("ls /sys/kernel/config/usb_gadget 2>/dev/null") == "")
+    e.key(K4, K4); e.run("sleep 1; (devtool watch </dev/null >> /tmp/w &); sleep 1"); e.shot(f"{SHOTS}/bt-type.png")
+    w = e.run("cat /tmp/w; >/tmp/w"); ok("keyboard and mice", "watching 3" in w, w)
+    e.key(H, 23, 26, ESC, 103, 59); t = typed(e); ok("letters, a Sym symbol, Esc, arrow, F1", downs(t) == [35, 23, 42, 2, 1, 103, 59], t)
+    e.key("+29", 46, "-29"); t = typed(e); ok("Ctrl+C", t == [("key", "29", "1"), ("key", "46", "1"), ("key", "46", "0"), ("key", "29", "0")], t)
+    e.key(f"+{FN}", SPACE, f"-{FN}"); typed(e)
+    e.key(f"+{C_}"); time.sleep(.6); e.key(f"-{C_}"); t = typed(e); xs = [int(v) for k, c, v in t if (k, c) == ("abs", "0")]
+    ok("exact pointer goes right", len(xs) > 5 and xs == sorted(xs), t)
+    e.key(f"+{ENTER}", f"+{X}", f"-{X}", f"-{ENTER}", 19); t = typed(e); ok("drag, wheel", ("key", "272", "1") in t and ("key", "272", "0") in t and ("rel", "8", "1") in t, t)
+    e.key(K8, X, X, X, X, C_, ESC); typed(e)
+    e.key(f"+{Z}"); time.sleep(.5); e.key(f"-{Z}", ENTER); t = typed(e); xs = [int(v) for k, c, v in t if (k, c) == ("rel", "0")]
+    ok("normal mouse", xs and max(xs) < 0 and sum(xs) < -20 and not [a for a in t if a[0] == "abs"] and ("key", "272", "1") in t, t)
+    pc("disconnect " + pc.device, 2); e.shot(f"{SHOTS}/bt-gone.png"); pc("connect " + pc.device, 4)
+    e.run("(devtool watch </dev/null >> /tmp/w &); sleep 1; >/tmp/w"); e.key(ENTER); t = typed(e); ok("works again after a break", ("key", "272", "1") in t, t)
+    e.run("kill -TERM $(pidof zerokvm); sleep 2"); ok("helper ends too", e.run("pidof zerokvm-bt") == ""); e.run("(zerokvm </dev/null >/tmp/log 2>&1 &); sleep 4"); pc("connect " + pc.device, 4)
+    e.key(B); e.shot(f"{SHOTS}/bt-restarted.png"); e.key(ESC, K4); e.run("(devtool watch </dev/null >> /tmp/w &); sleep 1; >/tmp/w"); e.key(H); t = typed(e); ok("remembered after a restart", 35 in downs(t), t)
+    e.key(f"+{FN}", SPACE, SPACE, f"-{FN}", B, K7); time.sleep(.5); e.shot(f"{SHOTS}/bt-forget.png"); e.key(K7); time.sleep(2); e.shot(f"{SHOTS}/bt-forgotten.png")
+    ok("forgotten", not e.run(HOSTS) and "Paired: yes" not in e.run("bluetoothctl </dev/null devices Paired"))
+    e.key(K6); time.sleep(1.5); ok("turned off", e.run("pidof zerokvm-bt") == "")
+
 def noroot(e):
     """Run as a plain user, with sudo refusing."""
     e.run("chmod 666 /dev/fb0 /dev/video0; printf '#!/bin/sh\\nexit 1\\n' > /bin/sudo; chmod 755 /bin/sudo; echo 'u:x:1000:1000::/home:/bin/sh' > /etc/passwd; chmod 777 /home")
     e.app(start=False); e.run("chmod 666 $LV_LINUX_KEYBOARD_DEVICE; (su u -c zerokvm >/tmp/log 2>&1 &); sleep 2"); e.key(K4); time.sleep(1); e.shot(f"{SHOTS}/refused.png")
     ok("still runs, no gadget", e.run("pidof zerokvm") != "" and e.run("ls /sys/kernel/config/usb_gadget") == "")
 
-TESTS = dict(picture=(picture, "pi"), signal=(signal, "pi"), modes=(modes, "pi"), link=(link, "pi"), usb=(usb, "x86"), monitor=(monitor, "x86"), phone=(phone, "x86"), noroot=(noroot, "x86"))
+TESTS = dict(picture=(picture, "pi"), signal=(signal, "pi"), modes=(modes, "pi"), link=(link, "pi"), usb=(usb, "x86"), monitor=(monitor, "x86"), phone=(phone, "x86"), bluetooth=(bluetooth, "x86"), noroot=(noroot, "x86"))
 
 def one(name):
     fn, arch = TESTS[name]; e = None

@@ -1,0 +1,17 @@
+[package]
+name = "zerokvm-bt"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "ZeroKVM's Bluetooth keyboard and mouse"
+
+[dependencies]
+gh0st-dbus = { path = "gh0st-dbus" }
+libc = "0.2"
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

@@ -4,6 +4,7 @@
 #
 # Needs: sudo apt install qemu-system-arm qemu-system-x86 busybox-static device-tree-compiler \
 #        gcc-aarch64-linux-gnu build-essential cpio xz-utils curl linux-headers-$KERNEL
+#        bluez bluez-test-tools dbus-daemon, for the test called bluetooth
 #        Python's Pillow, for test/sheet.py only
 set -eu
 cd "$(dirname "$0")/.."
@@ -62,7 +63,8 @@ build_module() {	# path in the kernel's source; Ubuntu ships neither of the two
 build_module drivers/usb/gadget/udc/dummy_hcd.c
 build_module drivers/video/fbdev/vfb.c
 pc_order="rc-core cec mc videobuf2-common videodev videobuf2-v4l2 videobuf2-memops videobuf2-vmalloc v4l2-dv-timings
-	videobuf2-dma-contig v4l2-tpg vivid udc-core hid usbhid hid-generic dummy_hcd vfb udl"
+	videobuf2-dma-contig v4l2-tpg vivid udc-core hid usbhid hid-generic dummy_hcd vfb udl
+	ecc ecdh_generic cmac af_alg algif_hash algif_skcipher bluetooth hci_vhci uhid"
 
 # --- the two small systems ----------------------------------------------------
 B=$RIG/build
@@ -77,6 +79,22 @@ for arch in pi pc; do
 		cc=gcc order=$pc_order busybox=/bin/busybox tty=ttyS0
 		# For the test called phone, if "web/build.sh pc" made it.
 		[ ! -s web/dist/zerokvm-web-pc ] || cp web/dist/zerokvm-web-pc "$r/bin/zerokvm-web"
+		# For bluetooth, if "bt/build.sh pc" made it: BlueZ with two adapters that hear each other.
+		if [ -s bt/dist/zerokvm-bt-pc ]; then
+			cp bt/dist/zerokvm-bt-pc "$r/bin/zerokvm-bt"
+			set -- /usr/libexec/bluetooth/bluetoothd /usr/bin/bluetoothctl /usr/bin/btvirt $(command -v btmon) $(command -v dbus-monitor) /usr/bin/dbus-daemon
+			cp "$@" "$r/bin/"
+			for f in $(ldd "$@" | grep -o '/[^ :]*\.so[^ :]*' | sort -u); do
+				mkdir -p "$r$(dirname "$f")"
+				cp -L "$f" "$r$f"
+			done
+			mkdir -p "$r/usr/share/dbus-1/system.d" "$r/run/dbus" "$r/var/lib/bluetooth"
+			cp /usr/share/dbus-1/system.conf "$r/usr/share/dbus-1/"
+			cp /usr/share/dbus-1/system.d/bluetooth.conf "$r/usr/share/dbus-1/system.d/" 2>/dev/null ||
+				cp /etc/dbus-1/system.d/bluetooth.conf "$r/usr/share/dbus-1/system.d/"
+			printf 'root:x:0:0::/home:/bin/sh\nmessagebus:x:100:100::/:/bin/sh\n' > "$r/etc/passwd"
+			printf 'root:x:0:\nmessagebus:x:100:\nbluetooth:x:101:\n' > "$r/etc/group"
+		fi
 	fi
 	cp "$busybox" "$r/bin/busybox"
 	$cc -O2 -static -o "$r/bin/devtool" test/devtool.c

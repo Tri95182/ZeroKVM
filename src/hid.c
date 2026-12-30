@@ -118,8 +118,25 @@ static uint8_t usage_for(const struct hid *h, int code, bool *shift)
 	return code >= 0 && code < 128 ? usage_of[code] : 0;
 }
 
+enum hid_state hid_state(const struct hid *h)
+{
+	if (!h->bt)
+		return h->state;
+	switch (h->bt->state) {
+	case BT_READY: case BT_CONNECTED: return HID_READY;
+	case BT_OFF: return HID_OFF;
+	case BT_STARTING: return HID_STARTING;
+	case BT_IDLE: case BT_WAITING: case BT_PAIRING: return HID_NO_CABLE;
+	default: return HID_FAILED;
+	}
+}
+
 static void put(struct hid *h, const uint8_t *msg, int n)
 {
+	if (h->bt) {
+		bt_report(h->bt, msg, n);
+		return;
+	}
 	if (h->fd >= 0 && h->state >= HID_ASLEEP)
 		(void)!send(h->fd, msg, n, MSG_NOSIGNAL | MSG_DONTWAIT);
 }

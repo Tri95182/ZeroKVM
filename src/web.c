@@ -4,13 +4,11 @@
 
 #include <errno.h>
 #include <fcntl.h>
-#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
 #define FAR INT64_MAX
@@ -40,103 +38,37 @@ static void drop_memory(struct web *w)
 	memset(w->buf, 0, sizeof w->buf);
 }
 
-static void ended(struct web *w)
-{
-	if (w->fd >= 0)
-		close(w->fd);
-	w->fd = -1;
-	w->viewers = 0;
-	drop_memory(w);
-}
-
 static bool say(struct web *w, const char *m)
 {
-	return w->fd >= 0 && send(w->fd, m, strlen(m), MSG_NOSIGNAL | MSG_DONTWAIT) > 0;
+	return program_say(&w->p, m);
 }
 
 void web_init(struct web *w)
 {
-	*w = (struct web){ .fd = -1 };
+	*w = (struct web){ .p.fd = -1 };
 }
 
-static void fail(struct web *w, const char *why)
+static void ended(struct web *w, enum web_state s)
 {
-	ended(w);
-	w->state = WEB_FAILED;
-	if (!w->error[0])
-		snprintf(w->error, sizeof w->error, "%s", why);
+	program_stop(&w->p);
+	w->viewers = 0;
+	drop_memory(w);
+	w->state = s;
 }
 
 void web_start(struct web *w)
 {
-	const char *given = getenv("ZEROKVM_WEB");
-	char path[300];
-	ssize_t n;
-	int s[2];
+	struct program p = w->p;
 
-	if (w->fd >= 0)
+	if (p.fd >= 0)
 		return;
-	web_reap(w);
-	if (w->child > 0) {
-		/* The last one is still closing its port. It has nothing to save. */
-		kill(w->child, SIGKILL);
-		waitpid(w->child, NULL, 0);
-	}
-	web_init(w);
-	w->owner = -1;
-	if (given && *given) {
-		snprintf(path, sizeof path, "%s", given);
-	} else {
-		n = readlink("/proc/self/exe", path, sizeof path - 5);
-		if (n <= 0) {
-			fail(w, strerror(errno));
-			return;
-		}
-		strcpy(path + n, "-web");
-	}
-	if (access(path, X_OK) < 0) {
-		fail(w, "The zerokvm-web program is missing.");
-		return;
-	}
-	if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, s) < 0) {
-		fail(w, strerror(errno));
-		return;
-	}
-	w->child = fork();
-	if (w->child == 0) {
-		sigset_t none;
-
-		sigemptyset(&none);
-		sigprocmask(SIG_SETMASK, &none, NULL);
-		signal(SIGUSR1, SIG_DFL);
-		if (s[1] == 3)
-			fcntl(3, F_SETFD, 0);
-		else
-			dup2(s[1], 3);
-		execl(path, path, (char *)NULL);
-		_exit(127);
-	}
-	close(s[1]);
-	w->fd = s[0];
-	if (w->child < 0) {
-		fail(w, strerror(errno));
-		return;
-	}
-	w->state = WEB_STARTING;
-	say(w, "hello\t1");
+	*w = (struct web){ .p = p, .owner = -1 };
+	w->state = program_start(&w->p, "-web", "ZEROKVM_WEB") ? WEB_STARTING : WEB_FAILED;
 }
 
 void web_stop(struct web *w)
 {
-	ended(w);
-	w->state = WEB_OFF;
-	web_reap(w);
-}
-
-void web_reap(struct web *w)
-{
-	if (w->child > 0 && waitpid(w->child, NULL, WNOHANG) != 0)
-		w->child = 0;
+	ended(w, WEB_OFF);
 }
 
 void web_new_password(struct web *w)
@@ -145,16 +77,6 @@ void web_new_password(struct web *w)
 }
 
 /* --- from the program ------------------------------------------------------ */
-
-/* Text for the screen: the fonts have only plain ASCII. */
-static void keep(char *out, size_t size, const char *from)
-{
-	size_t n = 0;
-
-	for (; from && *from && *from != '\t' && n + 1 < size; from++)
-		out[n++] = *from >= ' ' && *from < 127 ? *from : '?';
-	out[n] = 0;
-}
 
 static void set_viewers(struct web *w, int n)
 {
@@ -174,13 +96,11 @@ static bool numbers(const char *f, int count, const int (*limit)[2], int *out)
 		char *end;
 		long v;
 
-		if (!f)
-			return false;
 		v = strtol(f, &end, 10);
 		if (end == f || (*end && *end != '\t'))
 			return false;
 		out[i] = v < limit[i][0] ? limit[i][0] : v > limit[i][1] ? limit[i][1] : v;
-		f = *end ? end + 1 : NULL;
+		f = *end ? end + 1 : end;
 	}
 	return true;
 }
@@ -192,22 +112,20 @@ bool web_read(struct web *w, struct web_msg *m)
 		point[][2] = { { 0, 32767 }, { 0, 32767 }, { 0, 7 }, { -127, 127 } },
 		move[][2] = { { -127, 127 }, { -127, 127 }, { 0, 7 }, { -127, 127 } };
 	char s[4097], *f;
-	ssize_t n;
+	int r;
 
-	while (w->fd >= 0) {
-		n = recv(w->fd, s, sizeof s - 1, MSG_DONTWAIT);
-		if (n < 0 && (errno == EAGAIN || errno == EINTR))
+	while (w->p.fd >= 0) {
+		r = program_read(&w->p, s, sizeof s, &f);
+		if (!r)
 			return false;
 		*m = (struct web_msg){ .what = WEB_NEWS };
-		if (n <= 0) {
-			fail(w, w->state == WEB_STARTING ? "The web program didn't start." :
-			     "The web program stopped.");
+		if (r < 0) {
+			if (!w->p.error[0])
+				snprintf(w->p.error, sizeof w->p.error, "%s", w->state == WEB_STARTING ?
+					 "The web program didn't start." : "The web program stopped.");
+			ended(w, WEB_FAILED);
 			return true;
 		}
-		s[n] = 0;
-		f = strchr(s, '\t');
-		if (f)
-			*f++ = 0;
 		if (!strcmp(s, "done")) {
 			if (numbers(f, 2, done, m->n) && w->buf[m->n[0]].out &&
 			    w->buf[m->n[0]].serial == (uint32_t)m->n[1])
@@ -216,17 +134,15 @@ bool web_read(struct web *w, struct web_msg *m)
 		}
 		if (!strcmp(s, "ready")) {
 			w->state = WEB_UP;
-			keep(w->address, sizeof w->address, f);
-			f = f ? strchr(f, '\t') : NULL;
-			keep(w->fingerprint, sizeof w->fingerprint, f ? f + 1 : "");
+			field(w->fingerprint, sizeof w->fingerprint, field(w->address, sizeof w->address, f));
 			return true;
 		}
 		if (!strcmp(s, "password")) {
-			keep(w->password, sizeof w->password, f);
+			field(w->password, sizeof w->password, f);
 			return true;
 		}
 		if (!strcmp(s, "failed")) {
-			keep(w->error, sizeof w->error, f);
+			field(w->p.error, sizeof w->p.error, f);
 			continue;	/* it ends now, and that is told */
 		}
 		if (!strcmp(s, "viewers") && numbers(f, 1, one, m->n)) {
@@ -276,7 +192,7 @@ static int free_buffer(const struct web *w)
 
 int64_t web_due(const struct web *w, int64_t now)
 {
-	if (w->fd < 0 || !w->viewers || free_buffer(w) < 0)
+	if (w->p.fd < 0 || !w->viewers || free_buffer(w) < 0)
 		return FAR;
 	if (!w->news && w->mem && !w->unsent.w)
 		return FAR;
@@ -313,7 +229,7 @@ static bool new_memory(struct web *w, const struct frame *f)
 	c->cmsg_type = SCM_RIGHTS;
 	c->cmsg_len = CMSG_LEN(sizeof fd);
 	memcpy(CMSG_DATA(c), &fd, sizeof fd);
-	ok = sendmsg(w->fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT) > 0;
+	ok = sendmsg(w->p.fd, &msg, MSG_NOSIGNAL | MSG_DONTWAIT) > 0;
 	close(fd);
 	if (!ok) {
 		munmap(p, size * WEB_BUFS);
@@ -374,7 +290,7 @@ void web_status(struct web *w, const struct words *t)
 {
 	char m[sizeof w->status];
 
-	if (w->fd < 0 || !w->viewers)
+	if (w->p.fd < 0 || !w->viewers)
 		return;
 	snprintf(m, sizeof m, "status\t%s\t%s\t%s\t%s\t%s", t->trouble ? "error" : "waiting", t->title,
 		 t->line[0], t->line[1], t->line[2]);
@@ -390,7 +306,7 @@ void web_keys(struct web *w, enum hid_state s, const char *words)
 
 	snprintf(m, sizeof m, "keys\t%s\t%s", s == HID_READY ? "ready" : s == HID_ASLEEP ? "asleep" : "off",
 		 words);
-	if (w->fd >= 0 && strcmp(m, w->keys) && say(w, m))
+	if (w->p.fd >= 0 && strcmp(m, w->keys) && say(w, m))
 		strcpy(w->keys, m);
 }
 
@@ -398,6 +314,6 @@ void web_owner(struct web *w, enum owner o)
 {
 	static const char *const m[] = { "control\tnone", "control\tdevice", "control\tweb" };
 
-	if (w->fd >= 0 && w->owner != (int)o && say(w, m[o]))
+	if (w->p.fd >= 0 && w->owner != (int)o && say(w, m[o]))
 		w->owner = o;
 }

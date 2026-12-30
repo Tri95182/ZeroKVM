@@ -3,7 +3,7 @@
  *   devtool keys            reads key codes from the FIFO /tmp/keys, one per line
  *   devtool ctrl NODE NAME VALUE
  *   devtool edid NODE       prints the EDID that the driver holds
- *   devtool watch           prints what each USB input device types and points (the "computer")
+ *   devtool watch           prints what each USB or Bluetooth input device types and points (the "computer")
  *   devtool shell PROGRAM   run it with a Gh0st shell link; "pause" and "resume"
  *                           on the FIFO /tmp/shell, what it answers on stdout
  */
@@ -111,7 +111,7 @@ int main(int argc, char **argv)
 				continue;
 			ioctl(f, EVIOCGID, &id);
 			ioctl(f, EVIOCGNAME(sizeof name), name);
-			if (id.bustype != BUS_USB) {
+			if (id.bustype != BUS_USB && id.bustype != BUS_BLUETOOTH) {
 				close(f);
 				continue;
 			}

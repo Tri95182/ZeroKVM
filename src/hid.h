@@ -1,5 +1,5 @@
 /*
- * Keyboard and mouse for the computer, over USB.
+ * Keyboard and mouse for the computer, over USB or Bluetooth.
  *
  * The app turns key presses into USB reports and sends them to a helper
  * that runs as root (usb_helper.c). The helper owns the USB gadget and lives
@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include "bt.h"
 
 enum hid_state {
 	HID_OFF,		/* never started, or stopped */
@@ -22,6 +23,7 @@ enum hid_state {
 };
 
 struct hid {
+	struct bt *bt;		/* if set, reports go there and not over USB */
 	int fd;
 	pid_t child;
 	bool monitor;		/* the device is a USB monitor too */
@@ -43,6 +45,8 @@ struct hid {
 #define MOVE_REPORT 4
 
 void hid_init(struct hid *h);
+/* How far reports get, by the way they go now. */
+enum hid_state hid_state(const struct hid *h);
 /* Make the USB device, unless it is there. Another kind than before replaces it. */
 void hid_start(struct hid *h, bool monitor);
 void hid_stop(struct hid *h);

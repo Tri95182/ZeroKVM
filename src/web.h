@@ -7,8 +7,8 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-#include <sys/types.h>
 #include "control.h"
+#include "program.h"
 #include "source.h"
 
 #define WEB_BUFS 3
@@ -16,10 +16,9 @@
 enum web_state { WEB_OFF, WEB_STARTING, WEB_UP, WEB_FAILED };
 
 struct web {
-	int fd;
-	pid_t child;
+	struct program p;
 	enum web_state state;
-	char address[96], fingerprint[96], password[64], error[96];
+	char address[96], fingerprint[96], password[64];
 	int viewers;
 	/* the shared memory */
 	uint8_t *mem;
@@ -49,8 +48,6 @@ struct web_msg {
 void web_init(struct web *w);
 void web_start(struct web *w);
 void web_stop(struct web *w);
-/* A child ended: clean up if it was the program. */
-void web_reap(struct web *w);
 void web_new_password(struct web *w);
 /* The next message, false if there is none. WEB_NEWS: something in struct web changed. */
 bool web_read(struct web *w, struct web_msg *m);
