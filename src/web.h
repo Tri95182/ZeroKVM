@@ -54,6 +54,8 @@ bool web_read(struct web *w, struct web_msg *m);
 
 /* A new picture came: remember what changed. */
 void web_changed(struct web *w, const struct frame *f);
+/* The same, new all over. */
+void web_renewed(struct web *w);
 /* When the picture should go out: 0 now, INT64_MAX not before something else happens. */
 int64_t web_due(const struct web *w, int64_t now);
 void web_send(struct web *w, const struct frame *f, int64_t now);

@@ -72,6 +72,7 @@ static struct {
 	/* settings */
 	int preset, rate;
 	bool awake, phone, by_bt;	/* by_bt: keys go over Bluetooth */
+	int64_t asked;			/* when a pairing question last came or went */
 	/* figures */
 	bool stats;
 	int drawn, fps;
@@ -117,7 +118,7 @@ static void load_settings(void)
 		else if (!strcmp(key, "awake"))
 			app.awake = v;
 		else if (!strcmp(key, "source"))
-			app.hub.pick = v == FROM_USB ? FROM_USB : FROM_HDMI;
+			app.hub.pick = v == FROM_USB || v == FROM_ADAPTER ? v : FROM_HDMI;
 		else if (!strcmp(key, "mouse"))
 			app.control.normal = v;
 		else if (!strcmp(key, "phone"))
@@ -140,7 +141,7 @@ static void save_settings(void)
 	if (!f)
 		return;
 	fprintf(f, "version=1\nmode=%d\nrate=%d\nawake=%d\nsource=%d\nmouse=%d\nphone=%d\nbluetooth=%d\n", app.preset,
-		app.rate, app.awake, app.hub.pick == FROM_USB ? FROM_USB : FROM_HDMI, app.control.normal,
+		app.rate, app.awake, app.hub.pick == FROM_DEMO ? FROM_HDMI : app.hub.pick, app.control.normal,
 		app.phone, app.by_bt);
 	if (fclose(f) == 0)
 		rename(tmp, path);
@@ -343,6 +344,8 @@ static const char *hid_words(uint16_t *col)
 		default: return "Bluetooth off";
 		}
 	}
+	if (app.hub.pick == FROM_ADAPTER)
+		return "Keys need Bluetooth here: press B";
 	switch (app.hid.state) {
 	case HID_READY: *col = GOOD; return "USB connected";
 	case HID_ASLEEP: return "Asleep: press a key";
@@ -420,7 +423,7 @@ static void draw_bars(uint16_t *c, const struct frame *f, const struct view *v)
 	}
 }
 
-static const char *const picks[] = { "HDMI", "USB cable", "demo" };
+static const char *const picks[] = { "C790", "USB cable", "demo", "USB adapter" };
 
 static void draw_menu(uint16_t *c)
 {
@@ -447,8 +450,8 @@ static void draw_menu(uint16_t *c)
 		else if (i == ROW_BT)
 			strcpy(v, app.by_bt ? "on" : "off");
 		else if (i == ROW_MODE)
-			snprintf(v, sizeof v, "< %s %dHz >", edid_modes[app.menu_mode].label,
-				 edid_modes[app.menu_mode].hz);
+			snprintf(v, sizeof v, app.menu_pick == FROM_ADAPTER ? "< %s >" : "< %s %dHz >",
+				 edid_modes[app.menu_mode].label, edid_modes[app.menu_mode].hz);
 		else if (i == ROW_MOUSE)
 			strcpy(v, app.control.normal ? "< normal >" : "< exact >");
 		else if (i == ROW_RATE)
@@ -457,7 +460,7 @@ static void draw_menu(uint16_t *c)
 			strcpy(v, app.awake ? "< yes >" : "< no >");
 		if (i == app.row)
 			fill(c, 26, y, 264, 19, SELECT);
-		text(c, 32, y + 1, BIG, names[i], WHITE);
+		text(c, 32, y + 1, BIG, i == ROW_MODE && app.menu_pick == FROM_ADAPTER ? "Picture size" : names[i], WHITE);
 		text(c, 286 - text_width(SMALL, v), y + 3, SMALL, v, ACCENT);
 	}
 	/* How far down the list this is. */
@@ -646,8 +649,10 @@ static void draw(void)
 				 "Keys go to the computer. Fn+Space: back", WHITE);
 		else
 			draw_chips(c, (const char *const[5]){ "Type",
-				app.hub.now->absent ? "Use USB" : NULL,
-				app.hub.now->absent ? "Demo" : NULL, NULL, "Menu" });
+				app.hub.now->absent ? "USB cable" : NULL,
+				app.hub.now->absent ? "Demo" : NULL,
+				!app.hub.now->absent ? NULL : app.hub.pick == FROM_ADAPTER ? "C790" : "Adapter",
+				"Menu" });
 	}
 	if (f && !app.frozen.data)
 		app.hub.now->done(app.hub.now);
@@ -680,7 +685,8 @@ static void start_keys(void)
 {
 	if (app.by_bt)
 		bt_start(&app.bt);
-	if (!app.by_bt || app.hub.pick == FROM_USB)
+	/* A USB adapter has the only USB controller, as its host. */
+	if ((!app.by_bt && app.hub.pick != FROM_ADAPTER) || app.hub.pick == FROM_USB)
 		hid_start(&app.hid, app.hub.pick == FROM_USB);
 }
 
@@ -714,11 +720,12 @@ static void next_keys(void)
 static void use_source(enum pick pick, int mode)
 {
 	bool usb = pick == FROM_USB, was_usb = app.hub.pick == FROM_USB;
+	bool adapter = pick == FROM_ADAPTER, was_adapter = app.hub.pick == FROM_ADAPTER;
 
 	unfreeze();
 	app.preset = mode;
 	/* The computer reads what a USB monitor can do when it is plugged in: do that again. */
-	if (usb || was_usb) {
+	if (usb || was_usb || adapter) {
 		usbmon_detach(&app.hub.usb);
 		hid_stop(&app.hid);
 	}
@@ -726,7 +733,7 @@ static void use_source(enum pick pick, int mode)
 		hub_pick(&app.hub, pick, mode);
 	else
 		app.hub.now->set_mode(app.hub.now, mode);
-	if (usb || (was_usb && (app.keys != VIEW || app.phone)))
+	if (usb || ((was_usb || was_adapter) && (app.keys != VIEW || app.phone)))
 		start_keys();
 	app.bar_until = now_ms() + BAR_MS;
 	app.dirty = true;
@@ -837,16 +844,26 @@ static void close_menu(void)
 	app.page = PAGE_VIEW;
 	if (app.menu_pick != app.hub.pick || app.menu_mode != app.preset) {
 		if (app.menu_pick == app.hub.pick)
-			note("Asking the computer to switch");
+			note(app.menu_pick == FROM_ADAPTER ? "Changing the size" : "Asking the computer to switch");
 		use_source(app.menu_pick, app.menu_mode);
 	}
 	save_settings();
 }
 
+static enum pick next_pick(enum pick from, int step)
+{
+	static const enum pick order[3] = { FROM_HDMI, FROM_USB, FROM_ADAPTER };
+
+	for (int i = 0; i < 3; i++)
+		if (order[i] == from)
+			return order[(i + step + 3) % 3];
+	return FROM_HDMI;
+}
+
 static void menu_change(int step)
 {
 	if (app.row == ROW_SOURCE)
-		app.menu_pick = app.menu_pick == FROM_HDMI ? FROM_USB : FROM_HDMI;
+		app.menu_pick = next_pick(app.menu_pick, step);
 	else if (app.row == ROW_MOUSE)
 		app.control.normal = !app.control.normal;
 	else if (app.row == ROW_MODE)
@@ -944,6 +961,9 @@ static void bt_key(int code)
 	struct bt *b = &app.bt;
 	size_t n = strlen(app.code);
 
+	/* 6 is Yes with a question there and Turn off without: nobody can mean one that came just now. */
+	if ((code == KEY_6 || code == KEY_ENTER) && b->ask != ASK_ENTER && now_ms() - app.asked < 700)
+		return;
 	if (b->ask == ASK_ENTER) {
 		for (int i = 0; i < 10; i++)
 			if (code == digits[i] && n < 6) {
@@ -1069,8 +1089,9 @@ static void on_key(int code, int value)
 			use_source(FROM_DEMO, app.preset);
 		else if (code == KEY_6 && app.hub.pick == FROM_USB && app.hid.state == HID_FAILED)
 			start_keys();
-		if (code == KEY_5 && app.hub.now->absent) {
-			use_source(FROM_USB, app.preset);
+		if ((code == KEY_5 || code == KEY_7) && app.hub.now->absent) {
+			use_source(code == KEY_5 ? FROM_USB : app.hub.pick == FROM_ADAPTER ? FROM_HDMI : FROM_ADAPTER,
+				   app.preset);
 			save_settings();
 		}
 		return;
@@ -1191,11 +1212,18 @@ static void on_source(bool news)
 		app.dirty |= news;	/* other words, maybe */
 		return;
 	}
-	f = s->frame(s);
-	if (!f || f->serial == serial)
-		return;
-	serial = f->serial;
-	web_changed(&app.web, f);
+	if (s->whole) {
+		if (s->frames == serial)
+			return;
+		serial = s->frames;
+		web_renewed(&app.web);
+	} else {
+		f = s->frame(s);
+		if (!f || f->serial == serial)
+			return;
+		serial = f->serial;
+		web_changed(&app.web, f);
+	}
 	if (!app.frozen.data && app.page < PAGE_HELP)
 		app.pending = true;
 }
@@ -1437,7 +1465,11 @@ int main(int argc, char **argv)
 		if (p[5].revents)
 			for (struct web_msg m; web_read(&app.web, &m); )
 				on_web(&m);
+		enum bt_ask asked = app.bt.ask;
+
 		if (p[6].revents && bt_read(&app.bt)) {
+			if (app.bt.ask != asked)
+				app.asked = now_ms();
 			app.dirty = true;
 			if (app.bt.ask != ASK_ENTER)
 				app.code[0] = 0;

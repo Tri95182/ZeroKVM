@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Run ZeroKVM in emulators and check what it does. First: test/rig.sh
-   test/run.py [picture signal modes link usb monitor phone bluetooth noroot]
+   test/run.py [picture signal modes link usb monitor phone bluetooth adapter noroot]
    phone needs "web/build.sh pc" before test/rig.sh, and Node with Playwright. bluetooth needs
-   "bt/build.sh pc" before test/rig.sh.
+   "bt/build.sh pc" before test/rig.sh. adapter needs Python's Pillow.
 Screenshots go to $RIG/shots."""
-import os, re, subprocess, sys, time
+import io, os, re, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from emu import Emu, RIG, WEB_PORT
@@ -89,7 +89,7 @@ def downs(t): return [int(c) for k, c, v in t if k == "key" and v == "1"]
 
 def usb(e):
     """Keys and pointer as the computer on the other end of the cable sees them."""
-    e.run("echo 0 > /proc/sys/kernel/ctrl-alt-del")     # or the computer obeys and restarts
+    e.run("echo 0 > /proc/sys/kernel/ctrl-alt-del; (sleep 1000 & echo $! > /proc/sys/kernel/cad_pid)")     # or the computer obeys: restarts, or interrupts this shell
     e.app(); e.key(K4); e.run("sleep 2; (devtool watch >> /tmp/w &); sleep 1"); e.shot(f"{SHOTS}/type.png")
     w = e.run("cat /tmp/w; >/tmp/w"); ok("three devices", "watching 3" in w, w)
     e.key(H, 23, 26, ESC, 103, 59); ok("letters, a Sym symbol, Esc, arrow, F1", downs(typed(e)) == [35, 23, 42, 2, 1, 103, 59])
@@ -146,7 +146,7 @@ def monitor(e):
     e.run("echo 0 > /sys/class/graphics/fb1/blank; sleep 1.5"); fb1(e, GREEN); ok("and on", near(rgb(e.shot(f"{SHOTS}/monitor-on.png"), 40, 90), GREEN))
     e.key(K8, X, X, X, C_, ESC); e.run("sleep 5"); w, h = map(int, e.run("cat /sys/class/graphics/fb1/virtual_size").split(",")); ok("another mode", (w, h) != (1280, 720), (w, h))
     fb1(e, BLUE); ok("shows it", near(rgb(e.shot(f"{SHOTS}/monitor-mode.png"), 100, 90), BLUE))
-    e.key(K8, F, F, F, C_, ESC); time.sleep(3); px = e.shot(f"{SHOTS}/back-to-hdmi.png"); ok("back to HDMI", len(set(px)) > 6)
+    e.key(K8, F, F, F, Z, ESC); time.sleep(3); px = e.shot(f"{SHOTS}/back-to-hdmi.png"); ok("back to HDMI", len(set(px)) > 6)
     ok("no USB device left", not e.run("ls /sys/kernel/config/usb_gadget"), e.run("find /sys/kernel/config/usb_gadget"))
     e.key(K8, C_, ESC); e.run("sleep 4"); ok("and to USB again", "fb1" in e.run("ls /dev")); e.run("kill -9 $(pidof zerokvm | tr ' ' '\\n' | sort -n | head -1); sleep 3")
     ok("killed: all gone", not e.run("ls /sys/kernel/config/usb_gadget; ls /dev | grep fb1; mount | grep functionfs"), e.run("dmesg | tail -5; ps | grep zero"))
@@ -183,7 +183,9 @@ def phone(e):
         p("shot", f"{SHOTS}/phone-hdmi.png"); e.shot(f"{SHOTS}/phone-controls.png")
         e.key(K4, H); ok("the device takes over", downs(typed(e)) == [35]); p("watching"); e.key(f"+{FN}", SPACE, SPACE, f"-{FN}")
         e.run(SIGNAL + "1; sleep 1.5"); t = p("notice"); ok("why no picture", t == "Plug in an HDMI cable", t); e.run(SIGNAL + "0; sleep 2"); p("picture", 1280)
-        e.key(K8, C_, ESC); e.run("sleep 5"); fb1(e, RED, GREEN); p("picture", 1280)
+        e.put("/tmp/dongle-720", jpeg(1280, 720, [RED, GREEN])); e.run("(dongle jpeg </dev/null >/tmp/d 2>&1 &)"); e.key(K8, Z, ESC); e.run("sleep 4"); p("picture", 1280)
+        for c in (RED, BLUE): e.put("/tmp/dongle-720", jpeg(1280, 720, [c, GREEN])); time.sleep(1.5); got = tuple(map(int, p("pixel", 300, 300).split())); ok("USB adapter's picture", near(got, c, 14), got)
+        e.run("echo out > /tmp/dongle; sleep 1"); e.key(K8, C_, C_, ESC); e.run("sleep 5"); fb1(e, RED, GREEN); p("picture", 1280)
         for y, want in ((100, RED), (600, GREEN)): got = tuple(map(int, p("pixel", 600, y).split())); ok("USB picture", near(got, want, 14), got)
         fb1(e, BLUE, GREEN); time.sleep(1.5); got = tuple(map(int, p("pixel", 600, 100).split())); ok("follows", near(got, BLUE, 14), got)
         e.run("(devtool watch >> /tmp/w &); sleep 1; >/tmp/w"); p("take"); p("key", "b"); t = typed(e); ok("types there too", 48 in downs(t), t); p("shot", f"{SHOTS}/phone-usb.png")
@@ -206,7 +208,12 @@ class Computer:
         return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\x00-\x02\r]", "", t)
     def pair(self, yes=True):
         self("scan le", 2); self.e.key(K5); time.sleep(.5); self.e.key(K5); time.sleep(1)   # btvirt sends an advert once, when it starts
-        self("scan off"); self("pair " + self.device, 3); self.e.shot(f"{SHOTS}/bt-code.png")
+        self("scan off"); self("pair " + self.device, 1)
+        for _ in range(20):
+            px = self.e.shot(f"{SHOTS}/bt-code.png")
+            if rgb(px, 116, 95) != rgb(px, 100, 95): break      # the frame around the code
+        else: raise AssertionError("no code on the device")
+        time.sleep(.7)
         ok("nobody in before Yes", not self.e.run(HOSTS)); self("yes", .5)      # BlueZ may have said yes for the computer: both radios are its own
         self.e.key(K6 if yes else K4)
 
@@ -241,13 +248,50 @@ def bluetooth(e):
     ok("forgotten", not e.run(HOSTS) and "Paired: yes" not in e.run("bluetoothctl </dev/null devices Paired"))
     e.key(K6); time.sleep(1.5); ok("turned off", e.run("pidof zerokvm-bt") == "")
 
+BARS = [(191, 191, 191), (191, 191, 0), (0, 191, 191), (0, 191, 0), (191, 0, 191), (191, 0, 0), (0, 0, 191), (0, 0, 0)]
+
+def jpeg(w, h, colours, sub=1, tables=True):
+    """A JPEG of upright bars. sub: 0 is 4:4:4, 1 is 4:2:2, 2 is 4:2:0."""
+    from PIL import Image
+    im, b = Image.new("RGB", (w, h)), io.BytesIO()
+    for i, c in enumerate(colours): im.paste(c, (i * w // len(colours), 0, (i + 1) * w // len(colours), h))
+    im.save(b, "JPEG", quality=85, subsampling=sub); b = b.getvalue()
+    if not tables:      # many adapters leave out the Huffman tables, since everyone knows the standard ones
+        out, at = b[:2], 2
+        while b[at + 1] != 0xda:
+            n = 2 + int.from_bytes(b[at + 2:at + 4], "big"); out += b"" if b[at + 1] == 0xc4 else b[at:at + n]; at += n
+        b = out + b[at:]
+    return b
+
+def adapter(e):
+    """An HDMI-to-USB adapter: found, unpacked, silent, spoiled, pulled out, of the plain kind, and on a phone."""
+    def bars(what, x0=9, wide=302, want=BARS, y=90):
+        px = e.shot(f"{SHOTS}/adapter.png")
+        for i, c in enumerate(want): got = rgb(px, x0 + int((i + .5) * wide / len(want)), y); ok(f"{what}: bar {i}", near(got, c), f"{got} not {c}")
+    plug = lambda kind: e.run(f"(dongle {kind} </dev/null >>/tmp/d 2>&1 &); sleep 3")
+    e.put("/tmp/dongle-720", jpeg(1280, 720, BARS)); e.put("/tmp/dongle-1080", jpeg(1920, 1080, BARS, 2)); e.put("/tmp/dongle-480", jpeg(640, 480, BARS, 0, False))
+    e.app(args="--stats"); e.key(K8, Z); e.shot(f"{SHOTS}/adapter-menu.png"); e.key(ESC); e.shot(f"{SHOTS}/adapter-none.png")
+    ok("kept", "source=3" in e.run("cat /home/.config/zerokvm/settings")); plug("jpeg"); time.sleep(4); bars("found by itself")
+    ok("30 a second, not 60", "asked for 1280x720 at 30" in e.run("cat /tmp/d"), e.run("cat /tmp/d"))
+    e.key(K4); time.sleep(.3); e.shot(f"{SHOTS}/adapter-type.png"); ok("no USB keyboard tried", e.run("ls /sys/kernel/config/usb_gadget") == ""); e.key(f"+{FN}", SPACE, SPACE, f"-{FN}")
+    e.run("echo spoil > /tmp/dongle; sleep 1"); bars("after a spoiled one")
+    e.run("echo silent > /tmp/dongle; sleep 5"); e.shot(f"{SHOTS}/adapter-silent.png"); ok("says so", rgb(e.shot(f"{SHOTS}/adapter-silent.png"), 28, 60) != BARS[0])
+    e.run("echo go > /tmp/dongle; sleep 5"); bars("pictures again")
+    e.key(K8, X, X, X, Z, ESC); time.sleep(3); bars("1080, 4:2:0"); e.key(K8, Z, ESC); time.sleep(3); bars("480, 4:4:4, no tables", 47, 226)
+    ok("sizes", re.findall(r"asked for (\S+)", e.run("cat /tmp/d"))[-2:] == ["1920x1080", "640x480"], e.run("cat /tmp/d"))
+    e.run("echo out > /tmp/dongle; sleep 2"); e.shot(f"{SHOTS}/adapter-out.png"); ok("still runs", e.run("pidof zerokvm") != "")
+    raw = b"".join(b"\x51\x5b\x51\xf0" if x < 160 else b"\x29\xf0\x29\x6e" for x in range(320)) * 480; e.put("/tmp/dongle-480", raw)     # red and blue
+    plug("yuyv"); time.sleep(4); bars("plain video", 47, 226, [(255, 0, 0), (0, 0, 255)])
+    log = e.run("cat /tmp/log"); e.key(K8, F, F, F, C_, ESC); time.sleep(3); ok("back to the C790", near(rgb(e.shot(f"{SHOTS}/adapter-back.png"), 9 + 57, 90), BARS[1])); e.key(ESC); time.sleep(1); ok("quits", e.run("pidof zerokvm") == "")
+    return re.findall(r"in \d+ fps.*", log)[0]
+
 def noroot(e):
     """Run as a plain user, with sudo refusing."""
     e.run("chmod 666 /dev/fb0 /dev/video0; printf '#!/bin/sh\\nexit 1\\n' > /bin/sudo; chmod 755 /bin/sudo; echo 'u:x:1000:1000::/home:/bin/sh' > /etc/passwd; chmod 777 /home")
     e.app(start=False); e.run("chmod 666 $LV_LINUX_KEYBOARD_DEVICE; (su u -c zerokvm >/tmp/log 2>&1 &); sleep 2"); e.key(K4); time.sleep(1); e.shot(f"{SHOTS}/refused.png")
     ok("still runs, no gadget", e.run("pidof zerokvm") != "" and e.run("ls /sys/kernel/config/usb_gadget") == "")
 
-TESTS = dict(picture=(picture, "pi"), signal=(signal, "pi"), modes=(modes, "pi"), link=(link, "pi"), usb=(usb, "x86"), monitor=(monitor, "x86"), phone=(phone, "x86"), bluetooth=(bluetooth, "x86"), noroot=(noroot, "x86"))
+TESTS = dict(picture=(picture, "pi"), signal=(signal, "pi"), modes=(modes, "pi"), link=(link, "pi"), usb=(usb, "x86"), monitor=(monitor, "x86"), phone=(phone, "x86"), bluetooth=(bluetooth, "x86"), adapter=(adapter, "x86"), noroot=(noroot, "x86"))
 
 def one(name):
     fn, arch = TESTS[name]; e = None

@@ -41,7 +41,8 @@ class Emu:
     def run(self, cmd, timeout=20):
         self.n += 1
         self.s.sendall(f"{cmd}\necho E'N'D{self.n}.\n".encode())
-        return self.until(f"END{self.n}.", timeout).split(f"END{self.n}.")[0].strip()
+        try: return self.until(f"END{self.n}.", timeout).split(f"END{self.n}.")[0].strip()
+        except TimeoutError as x: raise TimeoutError(f"after {cmd[:200]!r}: {x}") from None
     def key(self, *codes, gap=.12):
         """30 taps a key, "+30" presses it, "-30" lets go."""
         for c in codes:
@@ -51,6 +52,13 @@ class Emu:
                  "LV_LINUX_KEYBOARD_DEVICE=/dev/input/$(basename $(ls -d $(grep -l 'test keyboard' "
                  "/sys/class/input/event*/device/name | xargs dirname)/event*))")
         if start: self.run(f"({env} zerokvm {args} >/tmp/log 2>&1 &); sleep 2")
+    def put(self, path, data):
+        """A file for the emulated machine, over the serial line."""
+        t = base64.b64encode(zlib.compress(data, 9, 31)).decode(); self.run("> /tmp/put")
+        for i in range(0, len(t), 900): self.run(f"echo {t[i:i + 900]} >> /tmp/put")
+        self.run(f"base64 -d /tmp/put | gzip -dc > {path}")
+        got = self.run(f"wc -c < {path}; crc32 {path} 2>/dev/null").split()
+        assert got[0] == str(len(data)), f"{path} arrived as {got}, not {len(data)} bytes"
     def shot(self, path):
         self.run("dd if=/dev/fb0 bs=640 count=170 2>/dev/null | gzip -c | base64 > /tmp/shot")
         for left in 2, 1, 0:        # the serial line can lose or mix in characters: gzip's checksum tells

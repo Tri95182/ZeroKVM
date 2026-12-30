@@ -182,6 +182,11 @@ void web_changed(struct web *w, const struct frame *f)
 		w->buf[i].old = around(w->buf[i].old, f->changed);
 }
 
+void web_renewed(struct web *w)
+{
+	web_changed(w, &(struct frame){ .changed = { 0, 0, w->w, w->h } });
+}
+
 static int free_buffer(const struct web *w)
 {
 	for (int i = 0; i < WEB_BUFS; i++)

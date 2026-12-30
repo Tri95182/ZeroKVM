@@ -1,13 +1,17 @@
-# On the device or an arm64 machine: make
+# On the device or an arm64 machine: make    (needs curl and cmake the first time, for libjpeg-turbo)
 # On a PC: make CROSS=aarch64-linux-gnu-
 CROSS ?=
 CC := $(CROSS)gcc
 CFLAGS ?= -O3
 ARCHFLAGS := $(if $(findstring aarch64,$(shell $(CC) -dumpmachine)),-mcpu=cortex-a53)
 SRC := $(wildcard src/*.c)
+JPEG := dist/jpeg-$(shell $(CC) -dumpmachine)
 
-zerokvm: $(SRC) $(wildcard src/*.h) Makefile
-	$(CC) -std=gnu11 $(CFLAGS) $(ARCHFLAGS) -Wall -Wextra -static -s -o $@ $(SRC) -lm
+zerokvm: $(SRC) $(wildcard src/*.h) Makefile $(JPEG)/libturbojpeg.a
+	$(CC) -std=gnu11 $(CFLAGS) $(ARCHFLAGS) -Wall -Wextra -static -s -o $@ -I$(JPEG) $(SRC) $(JPEG)/libturbojpeg.a -lm
+
+$(JPEG)/libturbojpeg.a: tools/turbojpeg.sh
+	tools/turbojpeg.sh $(CC) $(JPEG)
 
 deb: zerokvm
 	packaging/build-deb.sh

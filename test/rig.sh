@@ -64,6 +64,7 @@ build_module drivers/usb/gadget/udc/dummy_hcd.c
 build_module drivers/video/fbdev/vfb.c
 pc_order="rc-core cec mc videobuf2-common videodev videobuf2-v4l2 videobuf2-memops videobuf2-vmalloc v4l2-dv-timings
 	videobuf2-dma-contig v4l2-tpg vivid udc-core hid usbhid hid-generic dummy_hcd vfb udl
+	uvc uvcvideo usbip-core vhci-hcd
 	ecc ecdh_generic cmac af_alg algif_hash algif_skcipher bluetooth hci_vhci uhid"
 
 # --- the two small systems ----------------------------------------------------
@@ -98,7 +99,10 @@ for arch in pi pc; do
 	fi
 	cp "$busybox" "$r/bin/busybox"
 	$cc -O2 -static -o "$r/bin/devtool" test/devtool.c
-	$cc -std=gnu11 -O3 -static -s -o "$r/bin/zerokvm" src/*.c -lm
+	[ $arch = pi ] || $cc -O2 -static -o "$r/bin/dongle" test/dongle.c
+	jpeg=dist/jpeg-$($cc -dumpmachine)
+	[ -s "$jpeg/libturbojpeg.a" ] || tools/turbojpeg.sh $cc "$jpeg"
+	$cc -std=gnu11 -O3 -static -s -o "$r/bin/zerokvm" -I"$jpeg" src/*.c "$jpeg/libturbojpeg.a" -lm
 	for m in $order; do
 		echo "$m.ko" >> "$r/mods/order"
 	done

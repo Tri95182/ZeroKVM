@@ -6,6 +6,9 @@ static void open_source(struct hub *h, int preset)
 		h->now = &h->usb.s;
 		h->now->set_mode(h->now, preset);
 		h->now->next_ms = 0;
+	} else if (h->pick == FROM_ADAPTER) {
+		adapter_init(&h->adapter, preset);
+		h->now = &h->adapter.s;
 	} else {
 		hdmi_init(&h->hdmi, preset, h->pick == FROM_DEMO);
 		h->now = &h->hdmi.s;

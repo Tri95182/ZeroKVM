@@ -54,6 +54,7 @@ void hid_stop(struct hid *h);
 void hid_reap(struct hid *h);
 /* The helper said something, or went away. Returns true if the state changed. */
 bool hid_ready(struct hid *h);
+bool hid_switch_on_host(void);
 /* Look at the side switch. Returns true if the state changed. */
 bool hid_tick(struct hid *h);
 

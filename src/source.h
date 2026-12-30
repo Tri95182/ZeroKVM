@@ -1,5 +1,5 @@
 /*
- * Where a picture comes from. The C790, the USB monitor and the demo picture
+ * Where a picture comes from. The C790, a USB adapter, the USB monitor and the demo picture
  * all look like this to the rest of the app, which never asks which one it has.
  */
 #pragma once
@@ -18,6 +18,7 @@ struct source {
 	/* kept by the source */
 	bool live;		/* there is a picture */
 	bool absent;		/* nothing connected that could give one */
+	bool whole;		/* each picture is new all over, and work to unpack: ask only for those you need */
 	double hz;		/* 0 if it has no fixed rate */
 	unsigned long frames;	/* so far */
 	int64_t next_ms;	/* when tick() is due */

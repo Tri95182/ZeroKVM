@@ -396,7 +396,7 @@ void hid_stop(struct hid *h)
 }
 
 /* The USB hub is there only while the side switch is on Host. */
-static bool switch_on_host(void)
+bool hid_switch_on_host(void)
 {
 	return access("/sys/bus/usb/devices/1-1", F_OK) == 0 && !getenv("ZEROKVM_IGNORE_HUB");
 }
@@ -405,9 +405,9 @@ bool hid_tick(struct hid *h)
 {
 	enum hid_state was = h->state;
 
-	if (h->state == HID_NO_CABLE && switch_on_host())
+	if (h->state == HID_NO_CABLE && hid_switch_on_host())
 		h->state = HID_HOST_SWITCH;
-	else if (h->state == HID_HOST_SWITCH && !switch_on_host())
+	else if (h->state == HID_HOST_SWITCH && !hid_switch_on_host())
 		h->state = HID_NO_CABLE;
 	return h->state != was;
 }
@@ -464,7 +464,7 @@ bool hid_ready(struct hid *h)
 		else if (!strcmp(m, "state suspended"))
 			h->state = HID_ASLEEP;
 		else if (!strncmp(m, "state ", 6))
-			h->state = switch_on_host() ? HID_HOST_SWITCH : HID_NO_CABLE;
+			h->state = hid_switch_on_host() ? HID_HOST_SWITCH : HID_NO_CABLE;
 	}
 	return h->state != was || h->ep0 >= 0;
 }

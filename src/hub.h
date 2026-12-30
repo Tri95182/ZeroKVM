@@ -3,14 +3,17 @@
  * and the web page. It runs the picked source while anyone looks.
  */
 #pragma once
+#include "adapter.h"
 #include "hdmi.h"
 #include "usbmon.h"
 
-enum pick { FROM_HDMI, FROM_USB, FROM_DEMO };
+/* The C790, as a USB monitor, the demo picture, an HDMI-to-USB adapter. The settings file has the numbers. */
+enum pick { FROM_HDMI, FROM_USB, FROM_DEMO, FROM_ADAPTER };
 
 struct hub {
 	struct hdmi hdmi;
 	struct usbmon usb;
+	struct adapter adapter;
 	enum pick pick;
 	struct source *now;
 	bool screen, web;	/* who looks */

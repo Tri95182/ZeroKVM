@@ -1,14 +1,14 @@
 Package: zerokvm
-Version: 0.2.0
+Version: 0.3.0
 Architecture: arm64
 Maintainer: Tri95182 <13647217+Tri95182@users.noreply.github.com>
 Depends: kmod
-Recommends: sudo
+Recommends: sudo, bluez
 Section: APPLaunch
 Priority: optional
 Homepage: https://github.com/Tri95182/ZeroKVM
 Description: Pocket KVM for the CardputerZero
  Shows a computer's picture on the CardputerZero's screen, from HDMI through
- a Geekworm C790 adapter on the camera port or as a USB monitor, and types and
- points on that computer over USB. A phone or laptop on the same Wi-Fi can
+ a Geekworm C790 on the camera port or an HDMI-to-USB adapter, or as a USB
+ monitor. It types and points on that computer over USB or Bluetooth. A phone or laptop on the same Wi-Fi can
  watch and control it too, with a password.
